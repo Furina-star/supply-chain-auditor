@@ -1,0 +1,19 @@
+# Build artifacts (use `target/` instead of `/target` if you have standalone sub-projects)
+/target
+
+# Rustfmt backup files
+**/*.rs.bk
+
+# Windows MSVC debug symbols
+*.pdb
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Editor & OS files (optional if handled in a global gitignore)
+.vscode/
+.idea/
+.DS_Store
+*.swp
