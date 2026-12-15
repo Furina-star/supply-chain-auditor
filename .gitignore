@@ -17,3 +17,6 @@
 .idea/
 .DS_Store
 *.swp
+
+# Blueprint of the projects
+blueprint/
