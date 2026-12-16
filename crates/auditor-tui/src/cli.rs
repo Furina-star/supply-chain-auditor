@@ -42,10 +42,12 @@ impl Cli {
             });
         }
 
-        self.command.as_ref().map(|Command::Audit(args)| match args.target {
-            AuditTarget::Cargo => AuditMode::Cargo,
-            AuditTarget::Aur => AuditMode::Aur,
-        })
+        self.command
+            .as_ref()
+            .map(|Command::Audit(args)| match args.target {
+                AuditTarget::Cargo => AuditMode::Cargo,
+                AuditTarget::Aur => AuditMode::Aur,
+            })
     }
 
     /// Formats the active invocation string displayed in the top TUI status pill.
@@ -71,6 +73,11 @@ impl Cli {
             base.to_string()
         }
     }
+
+    /// Returns 'true' when colors are disabled via '--no-color' or the 'NO_COLOR' env var.
+    pub fn colors_disabled(&self) -> bool {
+        self.no_color || std::env::var_os("NO_COLOR").is_some()
+    }
 }
 
 /// Top-level CLI subcommands
@@ -80,7 +87,7 @@ pub enum Command {
     Audit(AuditArgs),
 }
 
-/// Arugments shared under the 'audit' subcommand.
+/// Arguments shared under the 'audit' subcommand.
 #[derive(Debug, Args)]
 pub struct AuditArgs {
     /// Target package ecosystem to audit.
@@ -97,7 +104,7 @@ pub enum AuditTarget {
     Aur,
 }
 
-/// CLI theme overrirde choices.
+/// CLI theme override choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ThemeChoice {
     /// Built-in Obsidian Slate palette.
@@ -115,4 +122,70 @@ pub enum DemoMode {
     Cargo,
     /// Show the AUR 'PKGBUILD' and '.install' mockup fixture.
     Aur,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_audit_cargo_with_trailing_global_flags() {
+        let cli = Cli::try_parse_from([
+            "supply-chain-auditor",
+            "audit",
+            "cargo",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("audit cargo invocation should parse");
+
+        assert_eq!(cli.resolve_mode(), Some(AuditMode::Cargo));
+        assert_eq!(cli.command_label(), "audit cargo --dry-run");
+        assert!(cli.dry_run);
+        assert!(cli.json);
+        assert_eq!(cli.theme, None);
+    }
+
+    #[test]
+    fn parses_audit_aur_with_leading_global_flags() {
+        let cli = Cli::try_parse_from([
+            "supply-chain-auditor",
+            "--dry-run",
+            "--no-color",
+            "audit",
+            "aur",
+        ])
+        .expect("audit aur invocation with leading flags should parse");
+
+        assert_eq!(cli.resolve_mode(), Some(AuditMode::Aur));
+        assert_eq!(cli.command_label(), "audit aur --dry-run");
+        assert!(cli.dry_run);
+        assert!(cli.no_color);
+    }
+
+    #[test]
+    fn parses_demo_mode_with_theme_override() {
+        let cli = Cli::try_parse_from([
+            "supply-chain-auditor",
+            "--demo",
+            "aur",
+            "--theme",
+            "matugen",
+        ])
+        .expect("demo invocation should parse");
+
+        assert_eq!(cli.resolve_mode(), Some(AuditMode::Aur));
+        assert_eq!(cli.command_label(), "--demo aur");
+        assert_eq!(cli.demo, Some(DemoMode::Aur));
+        assert_eq!(cli.theme, Some(ThemeChoice::Matugen));
+    }
+
+    #[test]
+    fn bare_invocation_resolves_no_audit_mode() {
+        let cli = Cli::try_parse_from(["supply-chain-auditor"])
+            .expect("bare invocation should parse without error");
+
+        assert_eq!(cli.resolve_mode(), None);
+        assert_eq!(cli.command_label(), "supply-chain-auditor");
+    }
 }
