@@ -1,6 +1,7 @@
 //! Core static analysis library for auditing Cargo crates and AUR packages.
 
 pub mod model;
+pub mod scoring;
 
 /// Exposes the crate version baked in from Cargo metadata.
 pub const fn core_version() -> &'static str {
