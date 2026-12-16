@@ -8,4 +8,7 @@ name = "supply-chain-auditor"
 path = "src/main.rs"
 
 [dependencies]
-auditor-core = { path = "../auditor-core"}
+anyhow.workspace = true
+auditor-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true
