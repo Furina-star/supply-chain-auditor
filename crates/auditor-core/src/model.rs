@@ -84,7 +84,7 @@ impl AnalyzerKind {
 /// Line change kind inside a unified diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DifflineKind {
+pub enum DiffLineKind {
     Context,
     Added,
     Removed,
@@ -99,4 +99,115 @@ pub enum Decision {
     Approved,
     Aborted,
     Quarantined,
+}
+
+/// Single static analysis finding tied to a rule and optional source line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule_id: String,
+    pub severity: Severity,
+    pub analyzer: AnalyzerKind,
+    // 1-based line number in the new file where the inline callout attaches.
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+impl Finding {
+    /// Whether this finding disables one-key auto-approve.
+    pub const fn blocks_auto_approve(&self) -> bool {
+        matches!(self.severity, Severity::Critical)
+    }
+}
+
+/// Single line inside a unified diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    // 1-based line numbers in the old and new file revisions.
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub kind: DiffLineKind,
+    // Raw text without the leading '+', '-', or space diff marker.
+    pub content: String,
+}
+
+/// Contiguous unified diff block with its header and lines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub header: String,
+    pub lines: Vec<DiffLine>,
+}
+
+/// Audit result for one inspected file inside a crate or AUR package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAudit {
+    pub path: String,
+    pub is_new: bool,
+    pub analyzer: AnalyzerKind,
+    pub hunks: Vec<DiffHunk>,
+    pub findings: Vec<Finding>,
+}
+
+impl FileAudit {
+    /// Number of findings attached to this file.
+    pub fn finding_count(&self) -> usize {
+        self.findings.len()
+    }
+
+    /// Highest severity present in this file, if any.
+    pub fn max_severity(&self) -> Option<Severity> {
+        self.findings.iter().map(|finding| finding.severity).max()
+    }
+}
+
+/// Audit result for one Cargo crate or AUR package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageAudit {
+    pub name: String,
+    pub old_version: Option<String>,
+    pub new_version: String,
+    pub dependency_path: Vec<String>,
+    pub status_note: Option<String>,
+    pub decision: Decision,
+    pub files: Vec<FileAudit>,
+}
+
+impl PackageAudit {
+    /// Walks every finding across this package's files without allocating.
+    pub fn all_findings(&self) -> impl Iterator<Item = &Finding> {
+        self.files.iter().flat_map(|file| file.findings.iter())
+    }
+
+    /// Total number of findings across this package's files.
+    pub fn finding_count(&self) -> usize {
+        self.files.iter().map(FileAudit::finding_count).sum()
+    }
+
+    /// Highest severity across this package's files, if any.
+    pub fn max_severity(&self) -> Option<Severity> {
+        self.files.iter().filter_map(FileAudit::max_severity).max()
+    }
+}
+
+/// Full audit session output shared between headless engines and the TUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub mode: AuditMode,
+    pub command: String,
+    pub dry_run: bool,
+    pub risk_score: u8,
+    pub risk_band: RiskBand,
+    pub decision: Decision,
+    pub packages: Vec<PackageAudit>,
+}
+
+impl AuditReport {
+    /// Walks every finding across all audited packages without allocating.
+    pub fn all_findings(&self) -> impl Iterator<Item = &Finding> {
+        self.packages.iter().flat_map(PackageAudit::all_findings)
+    }
+
+    /// True if any finding in the report is critical.
+    pub fn has_critical(&self) -> bool {
+        self.all_findings().any(Finding::blocks_auto_approve)
+    }
 }
