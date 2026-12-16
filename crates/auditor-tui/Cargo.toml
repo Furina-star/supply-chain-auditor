@@ -1,0 +1,11 @@
+[package]
+name = "auditor-tui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "supply-chain-auditor"
+path = "src/main.rs"
+
+[dependencies]
+auditor-core = { path = "../auditor-core"}

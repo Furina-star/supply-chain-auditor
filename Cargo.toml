@@ -1,6 +1,13 @@
-[package]
-name = "supply-chain-auditor"
+[workspace]
+members = ["crates/auditor-core", "crates/auditor-tui"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
