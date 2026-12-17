@@ -25,7 +25,6 @@ pub enum TreeRow {
 }
 
 /// Complete mutable UI state driven by keyboard events and rendered by Ratatui.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub struct AppState {
     /// Scored audit report being inspected.
@@ -46,7 +45,6 @@ pub struct AppState {
     pub should_quit: bool,
 }
 
-#[allow(dead_code)]
 impl AppState {
     /// Initializes TUI state, auto-expanding the first flagged package for immediate review.
     pub fn new(report: AuditReport) -> Self {

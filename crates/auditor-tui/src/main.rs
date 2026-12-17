@@ -5,15 +5,18 @@ mod cli;
 mod demo;
 mod event;
 mod theme;
+mod ui;
 
 use std::process::ExitCode;
 
 use anyhow::Result;
-use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
+use auditor_core::model::{AuditReport, Decision, RiskBand};
 use auditor_core::scoring::apply_report_score;
 use clap::{CommandFactory, Parser};
 
+use crate::app::AppState;
 use crate::cli::Cli;
+use crate::event::{AppEvent, EventHandler};
 use crate::theme::Theme;
 
 /// Exit code returned when an unexpected runtime or I/O error occurs.
@@ -22,10 +25,11 @@ const EXIT_ERROR: u8 = 1;
 /// Exit code returned when critical findings block automated approval.
 const EXIT_BLOCKED: u8 = 2;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args = Cli::parse();
 
-    match run(&args) {
+    match run(&args).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
@@ -35,7 +39,7 @@ fn main() -> ExitCode {
 }
 
 /// Dispatches CLI invocations to headless JSON reporting or the interactive TUI shell.
-fn run(args: &Cli) -> Result<ExitCode> {
+async fn run(args: &Cli) -> Result<ExitCode> {
     let Some(mode) = args.resolve_mode() else {
         Cli::command().print_help()?;
         println!();
@@ -60,28 +64,55 @@ fn run(args: &Cli) -> Result<ExitCode> {
         empty
     };
 
-    if args.json {
+    let final_report = if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+        report
     } else {
-        let target_label = match mode {
-            AuditMode::Cargo => "Cargo",
-            AuditMode::Aur => "AUR",
-        };
-        let source = if args.demo.is_some() { "demo" } else { "live" };
+        run_tui(report, &active_theme).await?
+    };
 
-        println!(
-            "supply-chain-auditor v{} — {source} {target_label} audit ({} packages, risk {}/100 {}, accent: {:?})",
-            auditor_core::core_version(),
-            report.packages.len(),
-            report.risk_score,
-            report.risk_band.label(),
-            active_theme.accent,
-        );
-    }
-
-    if report.has_critical() {
+    if final_report.decision == Decision::Aborted || final_report.has_critical() {
         Ok(ExitCode::from(EXIT_BLOCKED))
     } else {
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// Enter Ratatui alternate-screen mode, runs the event loop, and always restores the terminal.
+async fn run_tui(report: AuditReport, theme: &Theme) -> Result<AuditReport> {
+    let mut terminal = ratatui::init();
+    let result = tui_event_loop(&mut terminal, report, theme).await;
+    ratatui::restore();
+    result
+}
+
+/// Derives redraws strictly on incoming terminal key or resize events until quit.
+async fn tui_event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    report: AuditReport,
+    theme: &Theme,
+) -> Result<AuditReport> {
+    let mut app = AppState::new(report);
+    let mut events = EventHandler::spawn();
+
+    loop {
+        terminal.draw(|frame| ui::render(frame, &app, theme))?;
+
+        let Some(event) = events.next().await else {
+            break;
+        };
+
+        match event {
+            AppEvent::Key(key) => {
+                app.handle_key(key);
+                if app.should_quit {
+                    break;
+                }
+            }
+            // Resize wakes the loop so Ratatui automatically re-layouts on the next draw.
+            AppEvent::Resize(_, _) => {}
+        }
+    }
+
+    Ok(app.report)
 }

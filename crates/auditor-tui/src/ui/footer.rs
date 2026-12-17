@@ -15,8 +15,22 @@ pub fn render(frame: &mut Frame, area: Rect, _app: &AppState, theme: &Theme) {
     let mut spans = Vec::with_capacity(24);
     spans.push(Span::raw(" "));
 
-    push_hint(&mut spans, "j/k", "Move", theme.accent, theme.selection_bg, theme);
-    push_hint(&mut spans, "Tab", "Pane", theme.accent, theme.selection_bg, theme);
+    push_hint(
+        &mut spans,
+        "j/k",
+        "Move",
+        theme.accent,
+        theme.selection_bg,
+        theme,
+    );
+    push_hint(
+        &mut spans,
+        "Tab",
+        "Pane",
+        theme.accent,
+        theme.selection_bg,
+        theme,
+    );
 
     // Show the extra expand hint when there is comfortable horizontal room.
     if area.width >= 92 {
@@ -30,7 +44,14 @@ pub fn render(frame: &mut Frame, area: Rect, _app: &AppState, theme: &Theme) {
         );
     }
 
-    push_hint(&mut spans, "n/N", "Finding", theme.accent, theme.selection_bg, theme);
+    push_hint(
+        &mut spans,
+        "n/N",
+        "Finding",
+        theme.accent,
+        theme.selection_bg,
+        theme,
+    );
     push_hint(&mut spans, "a", "Approve", theme.bg, theme.clean, theme);
     push_hint(&mut spans, "x", "Abort", theme.bg, theme.crit, theme);
     push_hint(&mut spans, "Q", "Quarantine", theme.bg, theme.warn, theme);

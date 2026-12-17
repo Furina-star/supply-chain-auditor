@@ -11,7 +11,6 @@ use tokio::sync::mpsc;
 /// Polling slice used by the reader thread to check the shutdown flag cleanly.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppEvent {
     /// Keyboard press delivered from the terminal.
@@ -21,14 +20,12 @@ pub enum AppEvent {
 }
 
 /// Manages the background terminal reader thread and async 'AppEvent' receiver.
-#[allow(dead_code)]
 pub struct EventHandler {
     rx: mpsc::UnboundedReceiver<AppEvent>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
-#[allow(dead_code)]
 impl EventHandler {
     /// Spawns the background crossterm listener thread and returns an async receiver.
     pub fn spawn() -> Self {

@@ -10,7 +10,6 @@ use serde::Deserialize;
 use crate::cli::ThemeChoice;
 
 /// Complete set of terminal colors used across all TUI panes and badge.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     /// Whether ANSI colors are disabled ('--no-colors' or 'NO_COLOR').

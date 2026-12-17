@@ -45,9 +45,6 @@ pub(super) fn pill_style(fg: Color, bg: Color, theme: &Theme) -> Style {
     if theme.no_color {
         Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
     } else {
-        Style::default()
-            .fg(fg)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
+        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
     }
 }
