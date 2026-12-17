@@ -27,10 +27,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     }
 
     let (crit_count, warn_count, clean_count) = count_package_severities(app);
-    let risk_bg = match app.report.risk_band {
-        RiskBand::High => theme.crit,
-        RiskBand::Medium | RiskBand::Low => theme.warn,
-        RiskBand::Clean => theme.clean,
+    let (risk_fg, risk_bg) = match app.report.risk_band {
+        RiskBand::High => (theme.crit, theme.crit_bg),
+        RiskBand::Medium | RiskBand::Low => (theme.warn, theme.warn_bg),
+        RiskBand::Clean => (theme.clean, theme.add_bg),
     };
 
     let version_short = auditor_core::core_version()
@@ -65,17 +65,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     spans.extend([
         Span::styled(
             format!(" {crit_count} CRIT "),
-            pill_style(theme.bg, theme.crit, theme),
+            pill_style(theme.crit, theme.crit_bg, theme),
         ),
         Span::raw(" "),
         Span::styled(
             format!(" {warn_count} WARN "),
-            pill_style(theme.bg, theme.warn, theme),
+            pill_style(theme.warn, theme.warn_bg, theme),
         ),
         Span::raw(" "),
         Span::styled(
             format!(" {clean_count} CLEAN "),
-            pill_style(theme.bg, theme.clean, theme),
+            pill_style(theme.clean, theme.add_bg, theme),
         ),
         Span::raw(" "),
         Span::styled(
@@ -84,7 +84,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
                 app.report.risk_score,
                 app.report.risk_band.label()
             ),
-            pill_style(theme.bg, risk_bg, theme),
+            pill_style(risk_fg, risk_bg, theme),
         ),
     ]);
 

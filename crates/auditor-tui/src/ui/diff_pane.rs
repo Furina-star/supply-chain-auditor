@@ -211,7 +211,7 @@ fn push_callout_lines<'a>(
     ]));
 
     // Row 2: Severity badge pill + truncated message padded to the right border.
-    let badge_text = format!(" {} {} ", finding.rule_id, finding.severity.badge());
+    let badge_text = format!("[{} {}]", finding.rule_id, finding.severity.badge());
     let badge_len = badge_text.chars().count();
     let msg_budget = box_inner.saturating_sub(badge_len + 4);
     let msg = truncate_chars(&finding.message, msg_budget);
@@ -223,7 +223,7 @@ fn push_callout_lines<'a>(
         Span::raw(indent),
         Span::styled("│", border_style),
         Span::styled(" ", Style::default().bg(card_bg)),
-        Span::styled(badge_text, pill_style(theme.bg, accent, theme)),
+        Span::styled(badge_text, pill_style(accent, card_bg, theme)),
         Span::styled(
             format!("  {msg}{right_pad}"),
             Style::default().fg(theme.fg).bg(card_bg),
