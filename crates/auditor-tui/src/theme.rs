@@ -35,20 +35,20 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             no_color: false,
-            bg: Color::Rgb(0x0B, 0x11, 0x16),
-            surface: Color::Rgb(0x11, 0x1B, 0x24),
+            bg: Color::Reset,
+            surface: Color::Reset,
             selection_bg: Color::Rgb(0x1A, 0x2B, 0x38),
             border: Color::Rgb(0x26, 0x3B, 0x4A),
             accent: Color::Rgb(0xA2, 0xD2, 0xDF),
             accent_dim: Color::Rgb(0x7F, 0xB5, 0xC6),
             fg: Color::Rgb(0xEB, 0xF4, 0xF7),
             fg_muted: Color::Rgb(0x7C, 0x97, 0xA6),
-            crit: Color::Rgb(0xF8, 0x51, 0x49),
-            crit_bg: Color::Rgb(0x2A, 0x15, 0x19),
-            warn: Color::Rgb(0xE3, 0xB3, 0x41),
-            warn_bg: Color::Rgb(0x29, 0x22, 0x14),
-            clean: Color::Rgb(0x3F, 0xB9, 0x50),
-            add_bg: Color::Rgb(0x12, 0x26, 0x1E),
+            crit: Color::Rgb(0xE0, 0x7A, 0x7A),
+            crit_bg: Color::Rgb(0x2B, 0x1B, 0x1E),
+            warn: Color::Rgb(0xD9, 0xB6, 0x75),
+            warn_bg: Color::Rgb(0x29, 0x23, 0x18),
+            clean: Color::Rgb(0x7B, 0xC4, 0x9A),
+            add_bg: Color::Rgb(0x17, 0x26, 0x20),
         }
     }
 }
@@ -130,6 +130,7 @@ impl Theme {
         // transparent_bg always takes precedence over any configured bg hex value.
         if raw.transparent_bg {
             theme.bg = Color::Reset;
+            theme.surface = Color::Reset;
         }
 
         // Semantic alert colors stay locked unless explicitly opted in.
@@ -209,8 +210,8 @@ mod tests {
         let theme = Theme::default();
         assert!(!theme.no_color);
         assert_eq!(theme.accent, Color::Rgb(0xA2, 0xD2, 0xDF));
-        assert_eq!(theme.bg, Color::Rgb(0x0B, 0x11, 0x16));
-        assert_eq!(theme.crit, Color::Rgb(0xF8, 0x51, 0x49));
+        assert_eq!(theme.bg, Color::Reset);
+        assert_eq!(theme.crit, Color::Rgb(0xE0, 0x7A, 0x7A));
     }
 
     #[test]

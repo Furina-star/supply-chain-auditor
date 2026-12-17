@@ -52,9 +52,16 @@ pub fn render(frame: &mut Frame, area: Rect, _app: &AppState, theme: &Theme) {
         theme.selection_bg,
         theme,
     );
-    push_hint(&mut spans, "a", "Approve", theme.bg, theme.clean, theme);
-    push_hint(&mut spans, "x", "Abort", theme.bg, theme.crit, theme);
-    push_hint(&mut spans, "Q", "Quarantine", theme.bg, theme.warn, theme);
+    push_hint(&mut spans, "a", "Approve", theme.clean, theme.add_bg, theme);
+    push_hint(&mut spans, "x", "Abort", theme.crit, theme.crit_bg, theme);
+    push_hint(
+        &mut spans,
+        "Q",
+        "Quarantine",
+        theme.warn,
+        theme.warn_bg,
+        theme,
+    );
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),
