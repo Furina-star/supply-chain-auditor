@@ -48,3 +48,87 @@ pub(super) fn pill_style(fg: Color, bg: Color, theme: &Theme) -> Style {
         Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use auditor_core::model::AuditMode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::demo;
+
+    // Renders app into an in-memory terminal and returns its text lines.
+    fn render_to_string(app: &AppState, theme: &Theme, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, app, theme))
+            .expect("frame should render without panicking");
+
+        let buffer = terminal.backend().buffer();
+        let mut text = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn renders_cargo_and_aur_demos_at_standard_120x34() {
+        let theme = Theme::default();
+
+        let cargo_app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        let cargo_screen = render_to_string(&cargo_app, &theme, 120, 34);
+        assert!(cargo_screen.contains("DEPENDENCY TREE (5)"));
+        assert!(cargo_screen.contains("R-RS02 CRITICAL"));
+        assert!(cargo_screen.contains("BLOCKED - before cargo build"));
+
+        let aur_app = AppState::new(demo::build_report(
+            AuditMode::Aur,
+            "--demo aur".to_string(),
+            true,
+        ));
+        let aur_screen = render_to_string(&aur_app, &theme, 120, 34);
+        assert!(aur_screen.contains("FLAGGED PACKAGES (5)"));
+        assert!(aur_screen.contains("R-SH01 CRITICAL"));
+        assert!(aur_screen.contains("BLOCKED - awaiting decision"));
+    }
+
+    #[test]
+    fn renders_compact_80x24_with_all_risk_badges_visible() {
+        let theme = Theme::default();
+        let app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+
+        let screen = render_to_string(&app, &theme, 80, 24);
+        assert!(screen.contains("1 CRIT"));
+        assert!(screen.contains("1 WARN"));
+        assert!(screen.contains("3 CLEAN"));
+        assert!(screen.contains("RISK 100/100 HIGH"));
+        assert!(screen.contains("R-RS02 CRITICAL"));
+    }
+
+    #[test]
+    fn renders_tiny_terminal_and_monochrome_without_panicking() {
+        let mono = Theme::monochrome();
+        let app = AppState::new(demo::build_report(
+            AuditMode::Aur,
+            "--demo aur".to_string(),
+            true,
+        ));
+
+        let screen = render_to_string(&app, &mono, 40, 12);
+        assert!(!screen.trim().is_empty());
+    }
+}

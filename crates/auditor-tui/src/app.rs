@@ -439,4 +439,72 @@ mod tests {
         assert!(state.should_quit);
         assert_eq!(state.report.decision, Decision::Aborted);
     }
+
+    #[test]
+    fn switching_files_resets_diff_scroll_and_clamps_bounds() {
+        let mut state = cargo_state();
+
+        // Scroll down inside `build.rs`, then switch to `Cargo.toml` in the tree.
+        state.handle_key(key(KeyCode::Tab));
+        for _ in 0..50 {
+            state.handle_key(key(KeyCode::Char('j')));
+        }
+        let max_expected = total_diff_rows(state.active_file().unwrap()).saturating_sub(1);
+        assert_eq!(state.diff_scroll, max_expected);
+
+        state.handle_key(key(KeyCode::Tab));
+        state.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(
+            state.active_file().map(|f| f.path.as_str()),
+            Some("Cargo.toml")
+        );
+        assert_eq!(state.diff_scroll, 0);
+        assert_eq!(state.selected_finding, None);
+    }
+
+    #[test]
+    fn non_critical_package_can_be_approved_with_one_key() {
+        let mut state = cargo_state();
+
+        // Row 0: fast-serde-ext, Row 1: build.rs, Row 2: Cargo.toml, Row 3: macro-magic (WARN only).
+        state.selected_row = 3;
+        state.handle_key(key(KeyCode::Char('a')));
+
+        assert_eq!(state.report.packages[1].decision, Decision::Approved);
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Approved macro-magic")
+        );
+    }
+
+    #[test]
+    fn empty_report_handles_all_navigation_keys_safely() {
+        let empty = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut state = AppState::new(empty);
+
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('n'),
+            KeyCode::Char('N'),
+            KeyCode::Char('a'),
+            KeyCode::Char('Q'),
+        ] {
+            state.handle_key(key(code));
+        }
+
+        assert!(state.visible_rows().is_empty());
+        assert_eq!(state.active_file(), None);
+        assert!(!state.should_quit);
+    }
 }

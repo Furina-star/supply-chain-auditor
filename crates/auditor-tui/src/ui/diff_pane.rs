@@ -3,7 +3,7 @@
 use auditor_core::model::{AuditMode, DiffLine, DiffLineKind, FileAudit, Finding, Severity};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
@@ -190,9 +190,9 @@ fn push_callout_lines<'a>(
         Severity::Info => (theme.accent_dim, theme.surface),
     };
 
-    let indent = "      ";
-    // Reserve 2 columns for left/right borders and clamp cleanly on narrow terminals.
-    let box_inner = pane_width.saturating_sub(indent.len() + 3).max(20);
+    let indent = if pane_width >= 48 { "      " } else { "  " };
+    // Reserve columns for borders and clamp cleanly on narrow terminals.
+    let box_inner = pane_width.saturating_sub(indent.len() + 3).max(10);
     let horizontal = "─".repeat(box_inner);
 
     let border_style = if is_selected {
