@@ -22,14 +22,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
 
     let mut block = Block::default()
         .borders(Borders::ALL)
-        .borders_type(BorderType::Rounded)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(theme.bg))
         .title_top(
             Line::from(Span::styled(
                 format!(" {title_label} ({}) ", app.report.packages.len()),
                 Style::default()
-                    .fg(if focused { theme.accent} else { theme.fg_muted })
+                    .fg(if focused {
+                        theme.accent
+                    } else {
+                        theme.fg_muted
+                    })
                     .add_modifier(Modifier::BOLD),
             ))
             .left_aligned(),
@@ -38,11 +42,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     // Show a subtle TAB hint in the top-right border when the user can switch into this pane.
     if !focused {
         block = block.title_top(
-            Line::from(Span::styled(
-                " TAB ",
-                Style::default().fg(theme.fg_muted),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(" TAB ", Style::default().fg(theme.fg_muted))).right_aligned(),
         );
     }
 
@@ -54,9 +54,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     }
 
     let rows = app.visible_rows();
-    if row.is_empty() {
+    if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
+                " No packages to audit.",
                 Style::default().fg(theme.fg_muted),
             ))),
             inner,

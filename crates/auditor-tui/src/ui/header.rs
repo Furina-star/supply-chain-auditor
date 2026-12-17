@@ -36,7 +36,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     let version_short = auditor_core::core_version()
         .rsplit_once('.')
         .map_or(auditor_core::core_version(), |(major_minor, _)| major_minor);
-   
+
     let mut spans = vec![
         Span::styled(
             format!(" supply-chain-auditor v{version_short}"),

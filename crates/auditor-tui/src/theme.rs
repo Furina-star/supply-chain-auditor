@@ -10,7 +10,6 @@ use serde::Deserialize;
 use crate::cli::ThemeChoice;
 
 /// Terminal color tokens shared across all TUI panes and badges.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub no_color: bool,

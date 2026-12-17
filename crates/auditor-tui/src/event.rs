@@ -12,7 +12,6 @@ use tokio::sync::mpsc;
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Terminal input events delivered to the TUI loop.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppEvent {
     Key(KeyEvent),
@@ -20,14 +19,12 @@ pub enum AppEvent {
 }
 
 /// Owns the background terminal reader thread and async event receiver.
-#[allow(dead_code)]
 pub struct EventHandler {
     rx: mpsc::UnboundedReceiver<AppEvent>,
     stop: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
-#[allow(dead_code)]
 impl EventHandler {
     /// Spawns the background crossterm listener thread.
     pub fn spawn() -> Self {
