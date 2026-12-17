@@ -52,7 +52,7 @@ impl Default for Theme {
             bg: Color::Reset,
             surface: Color::Reset,
             selection_bg: Color::Rgb(0x1A, 0x2B, 0x38), // #1A2B38
-            border: Color::Rgb(0x26, 0x3B, 0x4A),       // #263B4A
+            border: Color::Rgb(0x52, 0x72, 0x84),       // #527284
             accent: Color::Rgb(0xA2, 0xD2, 0xDF),       // #A2D2DF
             accent_dim: Color::Rgb(0x7F, 0xB5, 0xC6),   // #7FB5C6
             fg: Color::Rgb(0xEB, 0xF4, 0xF7),           // #EBF4F7
@@ -225,6 +225,7 @@ mod tests {
         let theme = Theme::default();
         assert!(!theme.no_color);
         assert_eq!(theme.accent, Color::Rgb(0xA2, 0xD2, 0xDF));
+        assert_eq!(theme.border, Color::Rgb(0x52, 0x72, 0x84));
         assert_eq!(theme.bg, Color::Reset);
         assert_eq!(theme.crit, Color::Rgb(0xE0, 0x7A, 0x7A));
     }

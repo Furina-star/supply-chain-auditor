@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::AppState;
 use crate::theme::Theme;
-use crate::ui::pill_style;
+use crate::ui::badge_text_style;
 
 /// Renders the top status bar with counts, composite risk pill, and gatekeeper state.
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
@@ -27,10 +27,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     }
 
     let (crit_count, warn_count, clean_count) = count_package_severities(app);
-    let (risk_fg, risk_bg) = match app.report.risk_band {
-        RiskBand::High => (theme.crit, theme.crit_bg),
-        RiskBand::Medium | RiskBand::Low => (theme.warn, theme.warn_bg),
-        RiskBand::Clean => (theme.clean, theme.add_bg),
+    let risk_fg = match app.report.risk_band {
+        RiskBand::High => theme.crit,
+        RiskBand::Medium | RiskBand::Low => theme.warn,
+        RiskBand::Clean => theme.clean,
     };
 
     let version_short = auditor_core::core_version()
@@ -51,40 +51,40 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
+        Span::raw("  "),
     ];
 
     if !compact {
         spans.push(Span::styled(
-            format!(" {} ", app.report.command),
-            Style::default().fg(theme.fg).bg(theme.selection_bg),
+            app.report.command.as_str(),
+            Style::default().fg(theme.fg_muted),
         ));
-        spans.push(Span::raw(" "));
+        spans.push(Span::raw("  "));
     }
 
     spans.extend([
         Span::styled(
-            format!(" {crit_count} CRIT "),
-            pill_style(theme.crit, theme.crit_bg, theme),
+            format!("{crit_count} CRIT"),
+            badge_text_style(theme.crit, theme),
         ),
-        Span::raw(" "),
+        Span::raw("  "),
         Span::styled(
-            format!(" {warn_count} WARN "),
-            pill_style(theme.warn, theme.warn_bg, theme),
+            format!("{warn_count} WARN"),
+            badge_text_style(theme.warn, theme),
         ),
-        Span::raw(" "),
+        Span::raw("  "),
         Span::styled(
-            format!(" {clean_count} CLEAN "),
-            pill_style(theme.clean, theme.add_bg, theme),
+            format!("{clean_count} CLEAN"),
+            badge_text_style(theme.clean, theme),
         ),
-        Span::raw(" "),
+        Span::raw("  "),
         Span::styled(
             format!(
-                " RISK {}/100 {} ",
+                "RISK {}/100 {}",
                 app.report.risk_score,
                 app.report.risk_band.label()
             ),
-            pill_style(risk_fg, risk_bg, theme),
+            badge_text_style(risk_fg, theme),
         ),
     ]);
 
