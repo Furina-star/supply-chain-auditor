@@ -85,6 +85,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
 
     let highlight_style = if theme.no_color {
         Style::default().add_modifier(Modifier::REVERSED)
+    } else if focused {
+        Style::default()
+            .bg(theme.selection_bg)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().bg(theme.selection_bg)
     };
@@ -252,4 +256,62 @@ fn padded_line<'a>(mut left: Vec<Span<'a>>, right: Span<'a>, width: usize) -> Li
     }
 
     Line::from(left)
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::demo;
+
+    // Renders only the tree pane into an in-memory buffer for style assertions.
+    fn render_tree_buffer(app: &AppState, theme: &Theme) -> ratatui::buffer::Buffer {
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), app, theme))
+            .expect("tree pane should render");
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn selected_row_uses_selection_bg_without_rail() {
+        let theme = Theme::default();
+        let app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+
+        let buf = render_tree_buffer(&app, &theme);
+
+        // Initial Cargo selection is row 1 (`build.rs`) at y=3 below the 2-line expanded package.
+        let selected_cell = &buf[(1, 3)];
+        assert_eq!(selected_cell.symbol(), " ");
+        assert_eq!(selected_cell.bg, theme.selection_bg);
+        assert!(selected_cell.modifier.contains(Modifier::BOLD));
+
+        // Row 0 (`fast-serde-ext`) at y=1 is unselected and keeps canvas bg.
+        let unselected_cell = &buf[(1, 1)];
+        assert_eq!(unselected_cell.bg, theme.bg);
+    }
+
+    #[test]
+    fn unfocused_selected_row_keeps_selection_bg_without_bold() {
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        app.active_pane = ActivePane::Diff;
+
+        let buf = render_tree_buffer(&app, &theme);
+        let selected_cell = &buf[(1, 3)];
+        assert_eq!(selected_cell.symbol(), " ");
+        assert_eq!(selected_cell.bg, theme.selection_bg);
+        assert!(!selected_cell.modifier.contains(Modifier::BOLD));
+    }
 }
