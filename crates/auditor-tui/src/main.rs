@@ -1,7 +1,9 @@
 //! Interactive Ratatui gatekeeper and CLI entry point for supply-chain-auditor.
 
+mod app;
 mod cli;
 mod demo;
+mod event;
 mod theme;
 
 use std::process::ExitCode;
