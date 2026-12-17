@@ -1,5 +1,7 @@
 //! Interactive Ratatui gatekeeper and CLI entry point for supply-chain-auditor.
+
 mod cli;
+mod theme;
 
 use std::process::ExitCode;
 
@@ -9,11 +11,12 @@ use auditor_core::scoring::apply_report_score;
 use clap::{CommandFactory, Parser};
 
 use crate::cli::Cli;
+use crate::theme::Theme;
 
 /// Exit code returned when an unexpected runtime or I/O error occurs.
 const EXIT_ERROR: u8 = 1;
 
-/// Exit codereturned when critical findings block automated approval.
+/// Exit code returned when critical findings block automated approval.
 const EXIT_BLOCKED: u8 = 2;
 
 fn main() -> ExitCode {
@@ -36,6 +39,8 @@ fn run(args: &Cli) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
 
+    let active_theme = Theme::load(args.theme, args.colors_disabled());
+
     let mut report = AuditReport {
         mode,
         command: args.command_label(),
@@ -48,7 +53,7 @@ fn run(args: &Cli) -> Result<ExitCode> {
     apply_report_score(&mut report);
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?)
+        println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         let target_label = match mode {
             AuditMode::Cargo => "Cargo",
@@ -57,11 +62,11 @@ fn run(args: &Cli) -> Result<ExitCode> {
         let source = if args.demo.is_some() { "demo" } else { "live" };
 
         println!(
-            "supply-chain-auditor v{} — ready for {source} {target_label} audit (cmd: `{}`, theme: {:?}, no_color: {})",
+            "supply-chain-auditor v{} — ready for {source} {target_label} audit (cmd: `{}`, accent: {:?}, no_color: {})",
             auditor_core::core_version(),
             report.command,
-            args.theme,
-            args.colors_disabled(),
+            active_theme.accent,
+            active_theme.no_color,
         );
     }
 

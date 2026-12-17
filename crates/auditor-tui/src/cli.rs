@@ -107,11 +107,11 @@ pub enum AuditTarget {
 /// CLI theme override choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ThemeChoice {
-    /// Built-in Obsidian Slate palette.
+    /// Built-in Ice Blue palette.
     Default,
     /// Dynamic Matugen palette loaded from XDG config with silent fallback.
     Matugen,
-    /// Automatically use matugen if available, falling back to Obsidian Slate.
+    /// Automatically use matugen if available, falling back to Ice Blue.
     Auto,
 }
 
