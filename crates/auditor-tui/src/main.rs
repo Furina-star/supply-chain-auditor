@@ -1,6 +1,7 @@
 //! Interactive Ratatui gatekeeper and CLI entry point for supply-chain-auditor.
 
 mod cli;
+mod demo;
 mod theme;
 
 use std::process::ExitCode;
@@ -41,16 +42,21 @@ fn run(args: &Cli) -> Result<ExitCode> {
 
     let active_theme = Theme::load(args.theme, args.colors_disabled());
 
-    let mut report = AuditReport {
-        mode,
-        command: args.command_label(),
-        dry_run: args.dry_run,
-        risk_score: 0,
-        risk_band: RiskBand::Clean,
-        decision: Decision::Pending,
-        packages: Vec::new(),
+    let report = if args.demo.is_some() {
+        demo::build_report(mode, args.command_label(), args.dry_run)
+    } else {
+        let mut empty = AuditReport {
+            mode,
+            command: args.command_label(),
+            dry_run: args.dry_run,
+            risk_score: 0,
+            risk_band: RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        apply_report_score(&mut empty);
+        empty
     };
-    apply_report_score(&mut report);
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -62,11 +68,12 @@ fn run(args: &Cli) -> Result<ExitCode> {
         let source = if args.demo.is_some() { "demo" } else { "live" };
 
         println!(
-            "supply-chain-auditor v{} — ready for {source} {target_label} audit (cmd: `{}`, accent: {:?}, no_color: {})",
+            "supply-chain-auditor v{} — {source} {target_label} audit ({} packages, risk {}/100 {}, accent: {:?})",
             auditor_core::core_version(),
-            report.command,
+            report.packages.len(),
+            report.risk_score,
+            report.risk_band.label(),
             active_theme.accent,
-            active_theme.no_color,
         );
     }
 
