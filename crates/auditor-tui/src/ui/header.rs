@@ -37,19 +37,32 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         .rsplit_once('.')
         .map_or(auditor_core::core_version(), |(major_minor, _)| major_minor);
 
+    let compact = inner.width < 96;
+    let title_text = if compact {
+        format!(" auditor v{version_short}")
+    } else {
+        format!(" supply-chain-auditor v{version_short}")
+    };
+
     let mut spans = vec![
         Span::styled(
-            format!(" supply-chain-auditor v{version_short}"),
+            title_text,
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
-        Span::styled(
+        Span::raw(" "),
+    ];
+
+    if !compact {
+        spans.push(Span::styled(
             format!(" {} ", app.report.command),
             Style::default().fg(theme.fg).bg(theme.selection_bg),
-        ),
-        Span::raw("  "),
+        ));
+        spans.push(Span::raw(" "));
+    }
+
+    spans.extend([
         Span::styled(
             format!(" {crit_count} CRIT "),
             pill_style(theme.bg, theme.crit, theme),
@@ -73,16 +86,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
             ),
             pill_style(theme.bg, risk_bg, theme),
         ),
-    ];
+    ]);
 
     let (right_text, right_color) = gate_status(app, theme);
     let left_width: usize = spans.iter().map(Span::width).sum();
     let right_width = right_text.chars().count() + 1;
 
     // Only append right-aligned status when the terminal is wide enough to avoid wrapping.
-    if usize::from(inner.width) > left_width + right_width + 1 {
+    if usize::from(inner.width) >= left_width + right_width {
         let padding = usize::from(inner.width) - left_width - right_width;
-        spans.push(Span::raw(" ".repeat(padding)));
+        if padding > 0 {
+            spans.push(Span::raw(" ".repeat(padding)));
+        }
         spans.push(Span::styled(
             format!("{right_text} "),
             Style::default()
