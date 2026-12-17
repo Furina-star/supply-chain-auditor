@@ -40,15 +40,6 @@ pub fn render(frame: &mut Frame, app: &AppState, theme: &Theme) {
     footer::render(frame, vertical[2], app, theme);
 }
 
-/// Builds a high-contrast badge pill style that remains legible under '--no-color'.
-pub(super) fn pill_style(fg: Color, bg: Color, theme: &Theme) -> Style {
-    if theme.no_color {
-        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    } else {
-        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
-    }
-}
-
 /// Builds a bold text-only badge style without background fill.
 pub(super) fn badge_text_style(fg: Color, theme: &Theme) -> Style {
     if theme.no_color {
