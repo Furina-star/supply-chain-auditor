@@ -1,0 +1,254 @@
+//! Left pane showing the expandable package/crate tree and per-file flag counts.
+
+use auditor_core::model::{AuditMode, Decision, FileAudit, PackageAudit, Severity};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
+
+use crate::app::{ActivePane, AppState, TreeRow};
+use crate::theme::Theme;
+
+/// Renders the left-hand flagged package or dependency tree.
+pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
+    let focused = app.active_pane == ActivePane::Tree;
+    let border_color = if focused { theme.accent } else { theme.border };
+
+    let title_label = match app.report.mode {
+        AuditMode::Cargo => "DEPENDENCY TREE",
+        AuditMode::Aur => "FLAGGED PACKAGES",
+    };
+
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .borders_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.bg))
+        .title_top(
+            Line::from(Span::styled(
+                format!(" {title_label} ({}) ", app.report.packages.len()),
+                Style::default()
+                    .fg(if focused { theme.accent} else { theme.fg_muted })
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .left_aligned(),
+        );
+
+    // Show a subtle TAB hint in the top-right border when the user can switch into this pane.
+    if !focused {
+        block = block.title_top(
+            Line::from(Span::styled(
+                " TAB ",
+                Style::default().fg(theme.fg_muted),
+            ))
+            .right_aligned(),
+        );
+    }
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let rows = app.visible_rows();
+    if row.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                Style::default().fg(theme.fg_muted),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let width = usize::from(inner.width);
+    let items: Vec<ListItem<'_>> = rows
+        .iter()
+        .map(|row| match *row {
+            TreeRow::Package { pkg_idx } => build_package_item(
+                &app.report.packages[pkg_idx],
+                app.expanded.get(pkg_idx).copied().unwrap_or(false),
+                width,
+                theme,
+            ),
+            TreeRow::File { pkg_idx, file_idx } => {
+                let pkg = &app.report.packages[pkg_idx];
+                let is_last = file_idx + 1 == pkg.files.len();
+                build_file_item(&pkg.files[file_idx], is_last, width, theme)
+            }
+        })
+        .collect();
+
+    let highlight_style = if theme.no_color {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().bg(theme.selection_bg)
+    };
+
+    let list = List::new(items).highlight_style(highlight_style);
+    let mut state = ListState::default().with_selected(Some(app.selected_row));
+
+    frame.render_stateful_widget(list, inner, &mut state);
+}
+
+/// Builds a top-level package row (and its dep path line when expanded).
+fn build_package_item<'a>(
+    pkg: &'a PackageAudit,
+    is_expanded: bool,
+    width: usize,
+    theme: &Theme,
+) -> ListItem<'a> {
+    let arrow = if pkg.files.is_empty() {
+        "  "
+    } else if is_expanded {
+        "▼ "
+    } else {
+        "▸ "
+    };
+
+    let (sev_tag, sev_color) = severity_tag(pkg.max_severity(), theme);
+
+    // Show inline version next to the name only when there is no old->new transition.
+    let display_name = if pkg.old_version.is_none() {
+        format!("{} {}", pkg.name, pkg.new_version)
+    } else {
+        pkg.name.clone()
+    };
+
+    let left = vec![
+        Span::styled(format!(" {arrow}"), Style::default().fg(theme.fg_muted)),
+        Span::styled(
+            format!("{sev_tag} "),
+            Style::default().fg(sev_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(display_name, Style::default().fg(theme.fg)),
+    ];
+
+    let right = package_right_span(pkg, theme);
+    let mut lines = vec![padded_line(left, right, width)];
+
+    if is_expanded && !pkg.dependency_path.is_empty() {
+        let chain = pkg.dependency_path.join(" · ");
+        lines.push(Line::from(Span::styled(
+            format!("   via {chain}"),
+            Style::default().fg(theme.fg_muted),
+        )));
+    }
+
+    ListItem::new(lines)
+}
+
+/// Builds an indented child file row with branch glyphs and flag counts.
+fn build_file_item<'a>(
+    file: &'a FileAudit,
+    is_last: bool,
+    width: usize,
+    theme: &Theme,
+) -> ListItem<'a> {
+    let branch = if is_last { "   └─ " } else { "   ├─ " };
+    let count = file.finding_count();
+
+    let (badge_text, badge_color) = if count == 0 {
+        ("[clean]".to_string(), theme.fg_muted)
+    } else {
+        let noun = if count == 1 { "flag" } else { "flags" };
+        let text = if file.is_new {
+            format!("[NEW · {count} {noun}]")
+        } else {
+            format!("[{count} {noun}]")
+        };
+        let color = severity_color(file.max_severity(), theme);
+        (text, color)
+    };
+
+    let left = vec![
+        Span::styled(branch, Style::default().fg(theme.border)),
+        Span::styled(file.path.as_str(), Style::default().fg(theme.accent_dim)),
+    ];
+
+    let right = Span::styled(
+        badge_text,
+        Style::default()
+            .fg(badge_color)
+            .add_modifier(Modifier::BOLD),
+    );
+
+    ListItem::new(padded_line(left, right, width))
+}
+
+/// Picks the right-aligned metadata label for a package row.
+fn package_right_span(pkg: &PackageAudit, theme: &Theme) -> Span<'static> {
+    match pkg.decision {
+        Decision::Approved => Span::styled(
+            "[APPROVED]".to_string(),
+            Style::default()
+                .fg(theme.clean)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Decision::Quarantined => Span::styled(
+            "[QUARANTINED]".to_string(),
+            Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
+        ),
+        Decision::Pending | Decision::Aborted => {
+            if let Some(note) = &pkg.status_note {
+                let color = if pkg.finding_count() > 0 {
+                    theme.warn
+                } else {
+                    theme.fg_muted
+                };
+                Span::styled(note.clone(), Style::default().fg(color))
+            } else if let Some(old) = &pkg.old_version {
+                Span::styled(
+                    format!("{old}→{}", pkg.new_version),
+                    Style::default().fg(theme.accent_dim),
+                )
+            } else {
+                let count = pkg.finding_count();
+                let noun = if count == 1 { "flag" } else { "flags" };
+                Span::styled(
+                    format!("{count} {noun}"),
+                    Style::default().fg(theme.fg_muted),
+                )
+            }
+        }
+    }
+}
+
+/// Maps a package's max severity to its bracketed tag and color.
+fn severity_tag(severity: Option<Severity>, theme: &Theme) -> (&'static str, Color) {
+    match severity {
+        Some(Severity::Critical) => ("[CRIT]", theme.crit),
+        Some(Severity::High | Severity::Warn) => ("[WARN]", theme.warn),
+        Some(Severity::Info) | None => ("[OK]", theme.clean),
+    }
+}
+
+/// Maps a file's max severity to its semantic color.
+fn severity_color(severity: Option<Severity>, theme: &Theme) -> Color {
+    match severity {
+        Some(Severity::Critical) => theme.crit,
+        Some(Severity::High | Severity::Warn) => theme.warn,
+        Some(Severity::Info) | None => theme.clean,
+    }
+}
+
+/// Joins left spans and one right-aligned span padded to width.
+fn padded_line<'a>(mut left: Vec<Span<'a>>, right: Span<'a>, width: usize) -> Line<'a> {
+    let left_w: usize = left.iter().map(Span::width).sum();
+    let right_w = right.width();
+
+    if width > left_w + right_w + 1 {
+        let gap = width - left_w - right_w - 1;
+        left.push(Span::raw(" ".repeat(gap)));
+        left.push(right);
+        left.push(Span::raw(" "));
+    } else if width > left_w + 1 {
+        left.push(Span::raw(" "));
+        left.push(right);
+    }
+
+    Line::from(left)
+}
