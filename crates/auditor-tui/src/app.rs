@@ -1,0 +1,444 @@
+//! Interactive TUI state for pane focus, tree navigation, diff scrolling, and decisions.
+
+use auditor_core::model::{AuditReport, Decision, FileAudit, Finding, PackageAudit};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+// Row height of each inline AST callout card in the diff pane.
+pub const CALLOUT_ROWS: u16 = 3;
+
+/// Which main pane currently receives navigation keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePane {
+    Tree,
+    Diff,
+}
+
+/// Index pointer for one visible row in the left tree pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeRow {
+    Package { pkg_idx: usize },
+    File { pkg_idx: usize, file_idx: usize },
+}
+
+/// Mutable UI state driven by key events and rendered by Ratatui.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct AppState {
+    pub report: AuditReport,
+    pub active_pane: ActivePane,
+    // Indexed 1:1 with report.packages.
+    pub expanded: Vec<bool>,
+    // Cursor into visible_rows().
+    pub selected_row: usize,
+    pub diff_scroll: u16,
+    pub selected_finding: Option<usize>,
+    pub status_message: Option<String>,
+    pub should_quit: bool,
+}
+
+#[allow(dead_code)]
+impl AppState {
+    /// Builds initial state, auto-expanding the first flagged package.
+    pub fn new(report: AuditReport) -> Self {
+        let mut expanded = vec![false; report.packages.len()];
+        let mut selected_row = 0;
+
+        let initial_pkg = report
+            .packages
+            .iter()
+            .position(|pkg| pkg.finding_count() > 0 && !pkg.files.is_empty())
+            .or_else(|| report.packages.iter().position(|pkg| !pkg.files.is_empty()));
+
+        if let Some(pkg_idx) = initial_pkg {
+            expanded[pkg_idx] = true;
+            selected_row = pkg_idx + 1;
+        }
+
+        Self {
+            report,
+            active_pane: ActivePane::Tree,
+            expanded,
+            selected_row,
+            diff_scroll: 0,
+            selected_finding: None,
+            status_message: None,
+            should_quit: false,
+        }
+    }
+
+    /// Ordered list of currently visible package and file rows.
+    pub fn visible_rows(&self) -> Vec<TreeRow> {
+        let mut rows = Vec::with_capacity(self.report.packages.len() * 2);
+
+        for (pkg_idx, pkg) in self.report.packages.iter().enumerate() {
+            rows.push(TreeRow::Package { pkg_idx });
+            if self.expanded.get(pkg_idx).copied().unwrap_or(false) {
+                for file_idx in 0..pkg.files.len() {
+                    rows.push(TreeRow::File { pkg_idx, file_idx });
+                }
+            }
+        }
+
+        rows
+    }
+
+    /// Index of the selected package (directly or via one of its files).
+    pub fn active_package_index(&self) -> Option<usize> {
+        match self.visible_rows().get(self.selected_row).copied()? {
+            TreeRow::Package { pkg_idx } | TreeRow::File { pkg_idx, .. } => Some(pkg_idx),
+        }
+    }
+
+    /// Active (pkg_idx, file_idx) pair shown in the diff pane.
+    pub fn active_file_indices(&self) -> Option<(usize, usize)> {
+        match self.visible_rows().get(self.selected_row).copied()? {
+            TreeRow::File { pkg_idx, file_idx } => Some((pkg_idx, file_idx)),
+            TreeRow::Package { pkg_idx } => {
+                if self.report.packages.get(pkg_idx)?.files.is_empty() {
+                    None
+                } else {
+                    Some((pkg_idx, 0))
+                }
+            }
+        }
+    }
+
+    /// Currently selected package, if any.
+    pub fn active_package(&self) -> Option<&PackageAudit> {
+        self.report.packages.get(self.active_package_index()?)
+    }
+
+    /// File currently shown in the diff pane, if any.
+    pub fn active_file(&self) -> Option<&FileAudit> {
+        let (pkg_idx, file_idx) = self.active_file_indices()?;
+        self.report.packages.get(pkg_idx)?.files.get(file_idx)
+    }
+
+    /// Handles one key press and updates UI state.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.abort();
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('x') | KeyCode::Esc => self.abort(),
+            KeyCode::Tab => self.toggle_pane(),
+            KeyCode::Char('j') | KeyCode::Down => self.move_down(),
+            KeyCode::Char('k') | KeyCode::Up => self.move_up(),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if self.active_pane == ActivePane::Tree {
+                    self.toggle_expand();
+                }
+            }
+            KeyCode::Char('n') => self.jump_finding(true),
+            KeyCode::Char('N') => self.jump_finding(false),
+            KeyCode::Char('a') => self.approve_selected(),
+            KeyCode::Char('Q') => self.quarantine_selected(),
+            _ => {}
+        }
+    }
+
+    /// Toggles keyboard focus between the tree and diff panes.
+    pub fn toggle_pane(&mut self) {
+        self.status_message = None;
+        self.active_pane = match self.active_pane {
+            ActivePane::Tree => ActivePane::Diff,
+            ActivePane::Diff => ActivePane::Tree,
+        };
+    }
+
+    /// Moves the tree cursor down or scrolls the diff pane down.
+    pub fn move_down(&mut self) {
+        self.status_message = None;
+        match self.active_pane {
+            ActivePane::Tree => {
+                let row_count = self.visible_rows().len();
+                if row_count == 0 {
+                    return;
+                }
+                let prev_file = self.active_file_indices();
+                self.selected_row = (self.selected_row + 1).min(row_count - 1);
+                if self.active_file_indices() != prev_file {
+                    self.reset_diff_view();
+                }
+            }
+            ActivePane::Diff => {
+                let max_scroll = self
+                    .active_file()
+                    .map(total_diff_rows)
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                self.diff_scroll = self.diff_scroll.saturating_add(1).min(max_scroll);
+            }
+        }
+    }
+
+    /// Moves the tree cursor up or scrolls the diff pane up.
+    pub fn move_up(&mut self) {
+        self.status_message = None;
+        match self.active_pane {
+            ActivePane::Tree => {
+                let prev_file = self.active_file_indices();
+                self.selected_row = self.selected_row.saturating_sub(1);
+                if self.active_file_indices() != prev_file {
+                    self.reset_diff_view();
+                }
+            }
+            ActivePane::Diff => {
+                self.diff_scroll = self.diff_scroll.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Expands or collapses the selected package node in the tree.
+    pub fn toggle_expand(&mut self) {
+        self.status_message = None;
+        let rows = self.visible_rows();
+        let Some(row) = rows.get(self.selected_row).copied() else {
+            return;
+        };
+
+        match row {
+            TreeRow::Package { pkg_idx } => {
+                if !self.report.packages[pkg_idx].files.is_empty() {
+                    self.expanded[pkg_idx] = !self.expanded[pkg_idx]
+                }
+            }
+            TreeRow::File { pkg_idx, .. } => {
+                // Collapsing from a child file returns the cursor cleanly to its parent row.
+                self.expanded[pkg_idx] = false;
+                if let Some(parent_row) = self
+                    .visible_rows()
+                    .iter()
+                    .position(|r| *r == TreeRow::Package { pkg_idx })
+                {
+                    self.selected_row = parent_row;
+                }
+            }
+        }
+    }
+
+    /// Jumps diff_scroll to the next (forward = true) or previous finding.
+    pub fn jump_finding(&mut self, forward: bool) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let offsets = finding_scroll_offsets(file);
+        if offsets.is_empty() {
+            return;
+        }
+
+        let next_idx = match self.selected_finding {
+            None if forward => 0,
+            None => offsets.len() - 1,
+            Some(curr) if forward => (curr + 1) % offsets.len(),
+            Some(0) => offsets.len() - 1,
+            Some(curr) => curr - 1,
+        };
+
+        self.selected_finding = Some(next_idx);
+        // leave 1 line of context above the flagged source line when possible.
+        self.diff_scroll = offsets[next_idx].saturating_sub(1);
+    }
+
+    /// Approves the active package unless it has blocking CRITICAL findings.
+    pub fn approve_selected(&mut self) {
+        let Some(pkg_idx) = self.active_package_index() else {
+            return;
+        };
+        let pkg = &mut self.report.packages[pkg_idx];
+
+        if pkg.all_findings().any(Finding::blocks_auto_approve) {
+            self.status_message = Some(format!(
+                "Blocked: {} has CRITICAL findings — one-key approve disabled",
+                pkg.name
+            ));
+            return;
+        }
+
+        pkg.decision = Decision::Approved;
+        self.status_message = Some(format!("Approved {}", pkg.name));
+    }
+
+    /// Marks the active package quarantined so future installs skip it.
+    pub fn quarantine_selected(&mut self) {
+        let Some(pkg_idx) = self.active_package_index() else {
+            return;
+        };
+        let pkg = &mut self.report.packages[pkg_idx];
+        pkg.decision = Decision::Quarantined;
+        self.status_message = Some(format!("Quarantined {}", pkg.name));
+    }
+
+    /// Aborts the session and signals the event loop to exit blocked.
+    pub fn abort(&mut self) {
+        self.report.decision = Decision::Aborted;
+        self.should_quit = true;
+    }
+
+    /// Resets diff scroll and finding cursor when switching files.
+    fn reset_diff_view(&mut self) {
+        self.diff_scroll = 0;
+        self.selected_finding = None;
+    }
+}
+
+/// Visual row offset of each anchored finding in a file's rendered diff.
+pub fn finding_scroll_offsets(file: &FileAudit) -> Vec<u16> {
+    let mut offsets = Vec::with_capacity(file.findings.len());
+    let mut row: u16 = 0;
+
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        if hunk_idx > 0 {
+            row = row.saturating_add(1);
+        }
+        // Hunk header (`@@ ... @@`) occupies 1 row.
+        row = row.saturating_add(1);
+
+        for line in &hunk.lines {
+            let code_row = row;
+            row = row.saturating_add(1);
+
+            if let Some(new_line) = line.new_line {
+                let hits = file
+                    .findings
+                    .iter()
+                    .filter(|f| f.line == Some(new_line))
+                    .count();
+                for _ in 0..hits {
+                    offsets.push(code_row);
+                    row = row.saturating_add(CALLOUT_ROWS);
+                }
+            }
+        }
+    }
+
+    offsets
+}
+
+/// Total rendered row height of a file's hunks and inline callouts.
+pub fn total_diff_rows(file: &FileAudit) -> u16 {
+    let mut row: u16 = 0;
+
+    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+        if hunk_idx > 0 {
+            row = row.saturating_add(1);
+        }
+        row = row.saturating_add(1);
+
+        for line in &hunk.lines {
+            row = row.saturating_add(1);
+            if let Some(new_line) = line.new_line {
+                let hits = file
+                    .findings
+                    .iter()
+                    .filter(|f| f.line == Some(new_line))
+                    .count();
+                row = row.saturating_add(CALLOUT_ROWS.saturating_mul(hits as u16));
+            }
+        }
+    }
+
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use auditor_core::model::AuditMode;
+
+    use super::*;
+    use crate::demo;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn cargo_state() -> AppState {
+        AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ))
+    }
+
+    #[test]
+    fn startup_expands_first_flagged_package_and_selects_first_file() {
+        let state = cargo_state();
+
+        assert_eq!(state.active_pane, ActivePane::Tree);
+        assert!(state.expanded[0]);
+        assert_eq!(state.selected_row, 1);
+        assert_eq!(
+            state.active_file().map(|f| f.path.as_str()),
+            Some("build.rs")
+        );
+    }
+
+    #[test]
+    fn tab_switches_focus_and_scrolls_diff_independently() {
+        let mut state = cargo_state();
+
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.active_pane, ActivePane::Diff);
+
+        state.handle_key(key(KeyCode::Char('j')));
+        assert_eq!(state.diff_scroll, 1);
+        assert_eq!(state.selected_row, 1);
+
+        state.handle_key(key(KeyCode::Char('k')));
+        assert_eq!(state.diff_scroll, 0);
+    }
+
+    #[test]
+    fn enter_collapses_and_expands_package_cleanly() {
+        let mut state = cargo_state();
+
+        // Pressing Enter while on child file `build.rs` collapses parent and moves to row 0.
+        state.handle_key(key(KeyCode::Enter));
+        assert!(!state.expanded[0]);
+        assert_eq!(state.selected_row, 0);
+        assert_eq!(state.visible_rows().len(), 5);
+
+        // Pressing Space on the collapsed package re-expands its 2 files.
+        state.handle_key(key(KeyCode::Char(' ')));
+        assert!(state.expanded[0]);
+        assert_eq!(state.visible_rows().len(), 7);
+    }
+
+    #[test]
+    fn next_and_prev_finding_jump_between_anchored_lines() {
+        let mut state = cargo_state();
+
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.selected_finding, Some(0));
+        let first_scroll = state.diff_scroll;
+
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.selected_finding, Some(1));
+        assert!(state.diff_scroll > first_scroll);
+
+        state.handle_key(key(KeyCode::Char('N')));
+        assert_eq!(state.selected_finding, Some(0));
+        assert_eq!(state.diff_scroll, first_scroll);
+    }
+
+    #[test]
+    fn critical_package_blocks_one_key_approve_but_allows_quarantine_and_abort() {
+        let mut state = cargo_state();
+
+        // Package 0 (`fast-serde-ext`) has CRITICAL findings -> approve must stay Pending.
+        state.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(state.report.packages[0].decision, Decision::Pending);
+        assert!(state.status_message.is_some());
+
+        // Quarantine (`Q`) works on any package.
+        state.handle_key(key(KeyCode::Char('Q')));
+        assert_eq!(state.report.packages[0].decision, Decision::Quarantined);
+
+        // Abort (`x`) quits and records Decision::Aborted.
+        state.handle_key(key(KeyCode::Char('x')));
+        assert!(state.should_quit);
+        assert_eq!(state.report.decision, Decision::Aborted);
+    }
+}
