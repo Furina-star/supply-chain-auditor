@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod model;
+pub mod rules;
 pub mod scoring;
 
 /// Exposes the crate version baked in from Cargo metadata.
