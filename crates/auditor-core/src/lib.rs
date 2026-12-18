@@ -2,6 +2,7 @@
 
 pub mod diff;
 pub mod model;
+pub mod rules;
 pub mod scoring;
 
 /// Return the core library crate version from Cargo metadata.
