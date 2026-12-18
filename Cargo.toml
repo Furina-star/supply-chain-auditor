@@ -18,6 +18,12 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 toml = "0.8"
+cargo_metadata = "0.23"
+flate2 = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+similar = "2"
+syn = { version = "2", features = ["full", "visit"] }
+tar = "0.4"
 
 [profile.release]
 opt-level = 3
