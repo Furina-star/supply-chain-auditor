@@ -2,10 +2,16 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::env;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use cargo_metadata::{Metadata, Package, PackageId, TargetKind};
+use flate2::read::GzDecoder;
 use serde::Deserialize;
+use tar::Archive;
 use thiserror::Error;
 
 /// Errors returned while auditing Cargo dependencies.
@@ -169,7 +175,7 @@ pub fn extract_graph_info(metadata: &Metadata) -> HashMap<(String, String), Crat
         }
     }
 
-    // BFS from workspace members storing only parent pointers to avoid cloning paths per stop.
+    // BFS from workspace members storing only parent pointers to avoid cloning paths per step.
     let mut parent: HashMap<&PackageId, Option<&PackageId>> = HashMap::new();
     let mut queue: VecDeque<&PackageId> = VecDeque::new();
     for root in &metadata.workspace_members {
@@ -223,6 +229,168 @@ pub fn extract_graph_info(metadata: &Metadata) -> HashMap<(String, String), Crat
     }
 
     info_map
+}
+
+// 2 MiB safety cap per extracted source file.
+const MAX_INSPECTED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Audit-relevant files extracted in memory from a .crate archive without running code.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExtractedCrateFiles {
+    pub cargo_toml: Option<String>,
+    pub build_rs: Option<String>,
+    // Sorted (relative_path, content) under src/, populated only for proc-macro crates.
+    pub proc_macro_sources: Vec<(String, String)>,
+}
+
+/// Resolves Cargo's home dir from $CARGO_HOME or ~/.cargo.
+pub fn resolve_cargo_home() -> Option<PathBuf> {
+    if let Some(cargo_home) = env::var_os("CARGO_HOME")
+        && !cargo_home.is_empty()
+    {
+        return Some(PathBuf::from(cargo_home));
+    }
+
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
+    (!home.is_empty()).then(|| PathBuf::from(home).join(".cargo"))
+}
+
+/// Locates a cached <name>-<version>.crate archive inside $CARGO_HOME/registry/cache/.
+pub fn find_cached_crate(cargo_home: &Path, name: &str, version: &str) -> Option<PathBuf> {
+    let cache_root = cargo_home.join("registry").join("cache");
+    let entries = fs::read_dir(cache_root).ok()?;
+    let archive_name = format!("{name}-{version}.crate");
+
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&archive_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Runs cargo fetch so registry .crate archives are cached without running build scripts.
+pub fn run_cargo_fetch(manifest_path: &Path) -> Result<(), CargoAuditError> {
+    let output = Command::new("cargo")
+        .arg("fetch")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .output()
+        .map_err(|source| CargoAuditError::Io {
+            path: manifest_path.to_path_buf(),
+            source,
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CargoAuditError::CommandFailed {
+            command: format!("cargo fetch --manifest-path {}", manifest_path.display()),
+            message: if stderr.is_empty() {
+                format!("exited with status {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+
+    Ok(())
+}
+
+/// Strips the leading <name>-<version>/ prefix and rejects unsafe traversal paths.
+fn strip_archive_root(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(segment) => parts.push(segment.to_string_lossy()),
+            // Reject absolute paths or '..' traversal inside untrusted archives.
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    // Valid archive entries contain at least '<root-dir>/<file>'.
+    if parts.len() < 2 {
+        return None;
+    }
+
+    Some(parts[1..].join("/"))
+}
+
+/// Streams only audit-relevant files from a gzipped .crate reader into memory.
+pub fn extract_crate_files_from_reader<R: Read>(
+    reader: R,
+    include_proc_macro_sources: bool,
+) -> std::io::Result<ExtractedCrateFiles> {
+    let decoder = GzDecoder::new(reader);
+    let mut archive = Archive::new(decoder);
+    let mut extracted = ExtractedCrateFiles::default();
+
+    for entry_result in archive.entries()? {
+        let entry = entry_result?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+
+        // Scope 'entry.path()' so the immutable borrow drops before 'entry.take(...)' moves 'entry'.
+        let rel_path = {
+            let path = entry.path()?;
+            let Some(rel) = strip_archive_root(&path) else {
+                continue;
+            };
+            rel
+        };
+
+        let is_cargo_toml = rel_path == "Cargo.toml";
+        let is_build_rs = rel_path == "build.rs";
+        let is_proc_macro_rs =
+            include_proc_macro_sources && rel_path.starts_with("src/") && rel_path.ends_with(".rs");
+
+        if !(is_cargo_toml || is_build_rs || is_proc_macro_rs) {
+            continue;
+        }
+
+        // Cap reads to guard against decompression bombs inside untrusted archives.
+        let mut bytes = Vec::new();
+        entry
+            .take(MAX_INSPECTED_FILE_BYTES)
+            .read_to_end(&mut bytes)?;
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+
+        if is_cargo_toml {
+            extracted.cargo_toml = Some(content);
+        } else if is_build_rs {
+            extracted.build_rs = Some(content);
+        } else {
+            extracted.proc_macro_sources.push((rel_path, content));
+        }
+    }
+
+    // Sort proc-macro source files so TUI ordering and tests remain deterministic.
+    extracted
+        .proc_macro_sources
+        .sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    Ok(extracted)
+}
+
+/// Opens a cached .crate file from disk and streams audit-relevant files into memory.
+pub fn extract_crate_files(
+    archive_path: &Path,
+    include_proc_macro_sources: bool,
+) -> Result<ExtractedCrateFiles, CargoAuditError> {
+    let file = File::open(archive_path).map_err(|source| CargoAuditError::Io {
+        path: archive_path.to_path_buf(),
+        source,
+    })?;
+
+    extract_crate_files_from_reader(file, include_proc_macro_sources).map_err(|source| {
+        CargoAuditError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -319,5 +487,77 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         // Excludes local `my-app` and returns the 4 registry entries.
         assert_eq!(deltas.len(), 4);
         assert!(deltas.iter().all(|delta| delta.old_version.is_none()));
+    }
+
+    // Builds an in-memory .crate (.tar.gz) archive from (path, content) pairs.
+    fn build_test_crate_archive(entries: &[(&str, &str)]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+
+        for (path, content) in entries {
+            let bytes = content.as_bytes();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, bytes)
+                .expect("append tar entry");
+        }
+
+        let encoder = builder.into_inner().expect("finish tar");
+        encoder.finish().expect("finish gzip")
+    }
+
+    #[test]
+    fn strip_archive_root_normalizes_paths_and_blocks_traversal() {
+        assert_eq!(
+            strip_archive_root(Path::new("demo-0.1.0/build.rs")).as_deref(),
+            Some("build.rs")
+        );
+        assert_eq!(
+            strip_archive_root(Path::new("./demo-0.1.0/src/expand.rs")).as_deref(),
+            Some("src/expand.rs")
+        );
+        assert_eq!(strip_archive_root(Path::new("demo-0.1.0")), None);
+        assert_eq!(strip_archive_root(Path::new("demo-0.1.0/../evil.rs")), None);
+        assert_eq!(strip_archive_root(Path::new("/etc/passwd")), None);
+    }
+
+    #[test]
+    fn extract_crate_files_skips_unrelated_and_non_proc_macro_sources() {
+        let archive = build_test_crate_archive(&[
+            ("demo-0.1.0/Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("demo-0.1.0/build.rs", "fn main() {}\n"),
+            ("demo-0.1.0/src/lib.rs", "pub fn ok() {}\n"),
+            ("demo-0.1.0/README.md", "ignored\n"),
+        ]);
+
+        let extracted = extract_crate_files_from_reader(archive.as_slice(), false)
+            .expect("archive should extract");
+
+        assert_eq!(
+            extracted.cargo_toml.as_deref(),
+            Some("[package]\nname = \"demo\"\n")
+        );
+        assert_eq!(extracted.build_rs.as_deref(), Some("fn main() {}\n"));
+        assert!(extracted.proc_macro_sources.is_empty());
+    }
+
+    #[test]
+    fn extract_crate_files_collects_sorted_proc_macro_sources_when_enabled() {
+        let archive = build_test_crate_archive(&[
+            ("mac-1.0.0/Cargo.toml", "[lib]\nproc-macro = true\n"),
+            ("mac-1.0.0/src/z_helper.rs", "pub fn z() {}\n"),
+            ("mac-1.0.0/src/lib.rs", "pub fn entry() {}\n"),
+            ("mac-1.0.0/src/notes.txt", "not rust\n"),
+        ]);
+
+        let extracted = extract_crate_files_from_reader(archive.as_slice(), true)
+            .expect("proc-macro archive should extract");
+
+        assert_eq!(extracted.proc_macro_sources.len(), 2);
+        assert_eq!(extracted.proc_macro_sources[0].0, "src/lib.rs");
+        assert_eq!(extracted.proc_macro_sources[1].0, "src/z_helper.rs");
     }
 }
