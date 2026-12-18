@@ -1,6 +1,7 @@
 //! Core static analysis library for auditing Cargo crates and AUR packages.
 
 pub mod diff;
+pub mod engines;
 pub mod model;
 pub mod rules;
 pub mod scoring;
