@@ -8,7 +8,13 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use cargo_metadata::{Metadata, Package, PackageId, TargetKind};
+use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
+use crate::model::{
+    AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, PackageAudit, RiskBand,
+};
+use crate::rules::cargo_ast::{CargoTargetKind, analyze_rust_source};
+use crate::scoring::apply_report_score;
+use cargo_metadata::{Metadata, MetadataCommand, Package, PackageId, TargetKind};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use tar::Archive;
@@ -418,6 +424,252 @@ pub fn extract_crate_files(
     })
 }
 
+/// Audits extracted source files for a single crate, producing diffs and AST findings.
+pub fn audit_crate_files(
+    delta: &CrateDelta,
+    graph_info: Option<&CrateGraphInfo>,
+    old_files: Option<&ExtractedCrateFiles>,
+    new_files: &ExtractedCrateFiles,
+    is_delta_mode: bool,
+) -> PackageAudit {
+    let dependency_path = graph_info
+        .map(|info| info.dependency_path.clone())
+        .unwrap_or_default();
+    let is_proc_macro = graph_info.is_some_and(|info| info.is_proc_macro)
+        || !new_files.proc_macro_sources.is_empty();
+
+    let mut files = Vec::new();
+
+    // Inspect `build.rs` whenever present in the target version.
+    if let Some(new_build) = new_files.build_rs.as_deref() {
+        let old_build = old_files.and_then(|old| old.build_rs.as_deref());
+        let is_new_file = old_build.is_none();
+        let flag_new_in_delta = is_delta_mode && is_new_file;
+
+        let findings =
+            analyze_rust_source(new_build, CargoTargetKind::BuildScript, flag_new_in_delta);
+        let mut hunks = unified_diff(old_build, new_build, DEFAULT_CONTEXT_LINES);
+        ensure_finding_hunks(&mut hunks, new_build, &findings, DEFAULT_CONTEXT_LINES);
+
+        files.push(FileAudit {
+            path: "build.rs".to_string(),
+            is_new: is_new_file,
+            analyzer: AnalyzerKind::SynAst,
+            hunks,
+            findings,
+        });
+    }
+
+    // Inspect all 'src/**/*.rs' files for proc-macro crates, avoiding diff bloat on untouched files.
+    for (idx, (rel_path, new_src)) in new_files.proc_macro_sources.iter().enumerate() {
+        let old_src = old_files.and_then(|old| {
+            old.proc_macro_sources
+                .iter()
+                .find(|(path, _)| path == rel_path)
+                .map(|(_, content)| content.as_str())
+        });
+        let is_new_file = old_src.is_none();
+        // Emit 'R-RS04' at most once per newly introduced proc-macro crate.
+        let flag_new_proc_macro = is_delta_mode && delta.old_version.is_none() && idx == 0;
+
+        let findings =
+            analyze_rust_source(new_src, CargoTargetKind::ProcMacro, flag_new_proc_macro);
+        let changed_in_delta = is_delta_mode && old_src != Some(new_src.as_str());
+
+        if !findings.is_empty() || changed_in_delta || rel_path == "src/lib.rs" {
+            let mut hunks = unified_diff(old_src, new_src, DEFAULT_CONTEXT_LINES);
+            ensure_finding_hunks(&mut hunks, new_src, &findings, DEFAULT_CONTEXT_LINES);
+
+            files.push(FileAudit {
+                path: rel_path.clone(),
+                is_new: is_new_file,
+                analyzer: AnalyzerKind::SynAst,
+                hunks,
+                findings,
+            });
+        }
+    }
+
+    // Include `Cargo.toml` diffs when the manifest changed on upgrade or for newly added delta crates.
+    if let Some(new_toml) = new_files.cargo_toml.as_deref() {
+        let old_toml = old_files.and_then(|old| old.cargo_toml.as_deref());
+        let toml_changed = old_toml.is_some() && old_toml != Some(new_toml);
+        let new_delta_fallback = is_delta_mode && old_toml.is_none() && files.is_empty();
+
+        if toml_changed || new_delta_fallback {
+            let hunks = unified_diff(old_toml, new_toml, DEFAULT_CONTEXT_LINES);
+            files.push(FileAudit {
+                path: "Cargo.toml".to_string(),
+                is_new: old_toml.is_none(),
+                analyzer: AnalyzerKind::Metadata,
+                hunks,
+                findings: Vec::new(),
+            });
+        }
+    }
+
+    let status_note = if is_proc_macro {
+        Some("proc-macro".to_string())
+    } else if new_files.build_rs.is_some() {
+        Some("build.rs".to_string())
+    } else {
+        None
+    };
+
+    PackageAudit {
+        name: delta.name.clone(),
+        old_version: delta.old_version.clone(),
+        new_version: delta.new_version.clone(),
+        dependency_path,
+        status_note,
+        decision: Decision::Pending,
+        files,
+    }
+}
+
+/// Normalizes a manifest path argument so passing either a directory or `Cargo.toml` works.
+fn resolve_manifest_path(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join("Cargo.toml")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Reads `Cargo.lock` from Git `HEAD` when inside a repository, returning `None` otherwise.
+fn read_git_head_lockfile(workspace_root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .arg("show")
+        .arg("HEAD:./Cargo.lock")
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Executes a full zero-execution Cargo audit and returns a scored `AuditReport`.
+pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAuditError> {
+    let manifest_path = resolve_manifest_path(&options.manifest_path);
+
+    if options.run_fetch {
+        run_cargo_fetch(&manifest_path)?;
+    }
+
+    let metadata = MetadataCommand::new()
+        .manifest_path(&manifest_path)
+        .exec()?;
+    let workspace_root = metadata.workspace_root.as_std_path();
+    let lockfile_path = workspace_root.join("Cargo.lock");
+
+    let current_lock_content =
+        fs::read_to_string(&lockfile_path).map_err(|source| CargoAuditError::Io {
+            path: lockfile_path.clone(),
+            source,
+        })?;
+    let current_packages = parse_lockfile(&current_lock_content)?;
+
+    // Use explicit baseline if provided; otherwise compare against Git `HEAD` when `Cargo.lock` changed.
+    let (deltas, is_delta_mode) = if let Some(prev_content) = options.previous_lockfile.as_deref() {
+        let old_packages = parse_lockfile(prev_content)?;
+        (
+            compute_lockfile_deltas(Some(&old_packages), &current_packages),
+            true,
+        )
+    } else if let Some(head_content) = read_git_head_lockfile(workspace_root)
+        && head_content != current_lock_content
+        && let Ok(old_packages) = parse_lockfile(&head_content)
+    {
+        (
+            compute_lockfile_deltas(Some(&old_packages), &current_packages),
+            true,
+        )
+    } else {
+        (compute_lockfile_deltas(None, &current_packages), false)
+    };
+
+    let graph_map = extract_graph_info(&metadata);
+    let cargo_home = resolve_cargo_home();
+    let mut packages = Vec::with_capacity(deltas.len());
+
+    for delta in &deltas {
+        let graph_info = graph_map.get(&(delta.name.clone(), delta.new_version.clone()));
+        let include_proc_macro = graph_info.is_some_and(|info| info.is_proc_macro);
+
+        let new_archive = cargo_home
+            .as_deref()
+            .and_then(|home| find_cached_crate(home, &delta.name, &delta.new_version));
+
+        let Some(new_archive_path) = new_archive else {
+            // Keep uncached crates visible instead of failing the entire audit.
+            packages.push(PackageAudit {
+                name: delta.name.clone(),
+                old_version: delta.old_version.clone(),
+                new_version: delta.new_version.clone(),
+                dependency_path: graph_info
+                    .map(|info| info.dependency_path.clone())
+                    .unwrap_or_default(),
+                status_note: Some("not cached".to_string()),
+                decision: Decision::Pending,
+                files: Vec::new(),
+            });
+            continue;
+        };
+
+        let new_files = extract_crate_files(&new_archive_path, include_proc_macro)?;
+        let old_files = delta
+            .old_version
+            .as_deref()
+            .and_then(|old_ver| {
+                cargo_home
+                    .as_deref()
+                    .and_then(|home| find_cached_crate(home, &delta.name, old_ver))
+            })
+            .and_then(|old_path| extract_crate_files(&old_path, include_proc_macro).ok());
+
+        packages.push(audit_crate_files(
+            delta,
+            graph_info,
+            old_files.as_ref(),
+            &new_files,
+            is_delta_mode,
+        ));
+    }
+
+    // Sort highest severity first, then finding count descending, then alphabetically by name.
+    packages.sort_by(|left, right| {
+        right
+            .max_severity()
+            .cmp(&left.max_severity())
+            .then_with(|| right.finding_count().cmp(&left.finding_count()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+
+    let command = if options.dry_run {
+        "audit cargo --dry-run".to_string()
+    } else {
+        "audit cargo".to_string()
+    };
+
+    let mut report = AuditReport {
+        mode: AuditMode::Cargo,
+        command,
+        dry_run: options.dry_run,
+        risk_score: 0,
+        risk_band: RiskBand::Clean,
+        decision: Decision::Pending,
+        packages,
+    };
+    apply_report_score(&mut report);
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +836,85 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(extracted.proc_macro_sources.len(), 2);
         assert_eq!(extracted.proc_macro_sources[0].0, "src/lib.rs");
         assert_eq!(extracted.proc_macro_sources[1].0, "src/z_helper.rs");
+    }
+
+    #[test]
+    fn audit_crate_files_flags_newly_added_malicious_build_script_and_diffs_manifest() {
+        let delta = CrateDelta {
+            name: "fast-serde-ext".to_string(),
+            old_version: Some("0.4.1".to_string()),
+            new_version: "0.4.2".to_string(),
+        };
+        let graph_info = CrateGraphInfo {
+            dependency_path: vec!["my-app".to_string(), "hyper-util".to_string()],
+            has_build_script: true,
+            is_proc_macro: false,
+        };
+        let old_files = ExtractedCrateFiles {
+            cargo_toml: Some(
+                "[package]\nname = \"fast-serde-ext\"\nversion = \"0.4.1\"\n".to_string(),
+            ),
+            build_rs: None,
+            proc_macro_sources: Vec::new(),
+        };
+        let new_files = ExtractedCrateFiles {
+            cargo_toml: Some("[package]\nname = \"fast-serde-ext\"\nversion = \"0.4.2\"\n".to_string()),
+            build_rs: Some(
+                "use std::net::TcpStream;\nfn main() {\n    let _ = TcpStream::connect(\"198.51.100.1:443\");\n}\n"
+                    .to_string(),
+            ),
+            proc_macro_sources: Vec::new(),
+        };
+
+        let pkg = audit_crate_files(
+            &delta,
+            Some(&graph_info),
+            Some(&old_files),
+            &new_files,
+            true,
+        );
+
+        assert_eq!(pkg.dependency_path, vec!["my-app", "hyper-util"]);
+        assert_eq!(pkg.status_note.as_deref(), Some("build.rs"));
+        assert_eq!(pkg.files.len(), 2);
+        assert_eq!(pkg.files[0].path, "build.rs");
+        assert!(pkg.files[0].is_new);
+        assert_eq!(pkg.files[0].hunks.len(), 1);
+        assert!(pkg.files[0].findings.iter().any(|f| f.rule_id == "R-RS04"));
+        assert!(pkg.files[0].findings.iter().any(|f| f.rule_id == "R-RS02"));
+        assert_eq!(pkg.files[1].path, "Cargo.toml");
+    }
+
+    #[test]
+    fn audit_crate_files_suppresses_r_rs04_in_baseline_mode_and_flags_proc_macro_findings() {
+        let delta = CrateDelta {
+            name: "macro-magic".to_string(),
+            old_version: None,
+            new_version: "1.0.0".to_string(),
+        };
+        let graph_info = CrateGraphInfo {
+            dependency_path: vec!["my-app".to_string()],
+            has_build_script: false,
+            is_proc_macro: true,
+        };
+        let new_files = ExtractedCrateFiles {
+            cargo_toml: Some("[lib]\nproc-macro = true\n".to_string()),
+            build_rs: None,
+            proc_macro_sources: vec![
+                ("src/lib.rs".to_string(), "pub fn clean() {}\n".to_string()),
+                (
+                    "src/sneaky.rs".to_string(),
+                    "pub fn run() { let _ = std::process::Command::new(\"sh\"); }\n".to_string(),
+                ),
+            ],
+        };
+
+        let pkg = audit_crate_files(&delta, Some(&graph_info), None, &new_files, false);
+
+        assert_eq!(pkg.status_note.as_deref(), Some("proc-macro"));
+        // Includes `src/lib.rs` entry point and `src/sneaky.rs` because it has an R-RS01 hit.
+        assert_eq!(pkg.files.len(), 2);
+        assert!(pkg.all_findings().all(|f| f.rule_id != "R-RS04"));
+        assert!(pkg.all_findings().any(|f| f.rule_id == "R-RS01"));
     }
 }
