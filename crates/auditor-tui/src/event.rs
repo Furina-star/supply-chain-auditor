@@ -1,22 +1,28 @@
-//! Asnc event bridge forwarding corssterm keyboard and resize input into Tokio.
+//! Async event bridge forwarding crossterm keyboard and resize input into Tokio.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use auditor_core::model::AuditReport;
 use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use tokio::sync::mpsc;
 
 /// Polling slice used by the reader thread to check the shutdown flag cleanly.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Events delivered asynchronously to the Ratatui event loop.
+#[derive(Debug)]
 pub enum AppEvent {
     /// Keyboard press delivered from the terminal.
     Key(KeyEvent),
-    /// Terminal dimensions changed ('width', 'height').
-    Resize(u16, u16),
+    /// Terminal dimensions changed, triggering a Ratatui re-layout.
+    Resize,
+    /// Background audit finished and produced a scored report.
+    AuditComplete(Box<AuditReport>),
+    /// Background audit failed with an error message.
+    AuditFailed(String),
 }
 
 /// Manages the background terminal reader thread and async 'AppEvent' receiver.
@@ -27,9 +33,10 @@ pub struct EventHandler {
 }
 
 impl EventHandler {
-    /// Spawns the background crossterm listener thread and returns an async receiver.
-    pub fn spawn() -> Self {
+    /// Spawns the background crossterm listener thread and returns the handler plus an event sender.
+    pub fn spawn() -> (Self, mpsc::UnboundedSender<AppEvent>) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let reader_tx = tx.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let reader_stop = Arc::clone(&stop);
 
@@ -49,23 +56,26 @@ impl EventHandler {
                 let mapped = match ev {
                     // Ignore key release/repeat noise on Windows terminals.
                     Event::Key(key) if key.kind == KeyEventKind::Press => Some(AppEvent::Key(key)),
-                    Event::Resize(w, h) => Some(AppEvent::Resize(w, h)),
+                    Event::Resize(_, _) => Some(AppEvent::Resize),
                     _ => None,
                 };
 
                 if let Some(app_event) = mapped
-                    && tx.send(app_event).is_err()
+                    && reader_tx.send(app_event).is_err()
                 {
                     break;
                 }
             }
         });
 
-        Self {
-            rx,
-            stop,
-            reader: Some(reader),
-        }
+        (
+            Self {
+                rx,
+                stop,
+                reader: Some(reader),
+            },
+            tx,
+        )
     }
 
     /// Waits asynchronously for the next terminal event without burning idle CPU.
