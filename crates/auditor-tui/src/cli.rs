@@ -1,5 +1,8 @@
 //! Command-line argument definitions and helpers for supply-chain-auditor.
 
+use std::path::PathBuf;
+
+use auditor_core::engines::cargo::CargoAuditOptions;
 use auditor_core::model::AuditMode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -44,8 +47,8 @@ impl Cli {
 
         self.command
             .as_ref()
-            .map(|Command::Audit(args)| match args.target {
-                AuditTarget::Cargo => AuditMode::Cargo,
+            .map(|Command::Audit(args)| match &args.target {
+                AuditTarget::Cargo { .. } => AuditMode::Cargo,
                 AuditTarget::Aur => AuditMode::Aur,
             })
     }
@@ -59,8 +62,8 @@ impl Cli {
             }
         } else {
             match &self.command {
-                Some(Command::Audit(args)) => match args.target {
-                    AuditTarget::Cargo => "audit cargo",
+                Some(Command::Audit(args)) => match &args.target {
+                    AuditTarget::Cargo { .. } => "audit cargo",
                     AuditTarget::Aur => "audit aur",
                 },
                 None => "supply-chain-auditor",
@@ -77,6 +80,28 @@ impl Cli {
     /// Returns 'true' when colors are disabled via '--no-color' or the 'NO_COLOR' env var.
     pub fn colors_disabled(&self) -> bool {
         self.no_color || std::env::var_os("NO_COLOR").is_some()
+    }
+
+    /// Builds `CargoAuditOptions` from CLI arguments when auditing Cargo dependencies.
+    pub fn cargo_options(&self) -> CargoAuditOptions {
+        let mut options = CargoAuditOptions {
+            dry_run: self.dry_run,
+            ..Default::default()
+        };
+
+        if let Some(Command::Audit(args)) = &self.command
+            && let AuditTarget::Cargo {
+                manifest_path,
+                no_fetch,
+            } = &args.target
+        {
+            if let Some(path) = manifest_path {
+                options.manifest_path = path.clone();
+            }
+            options.run_fetch = !no_fetch;
+        }
+
+        options
     }
 }
 
@@ -96,11 +121,18 @@ pub struct AuditArgs {
 }
 
 /// Package ecosystem targets supported by 'audit'
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum AuditTarget {
-    /// Audit Rust dependencies ('Cargo.lock', 'build.rs', and 'proc-macro' crates).
-    Cargo,
-    /// Audit Arch User Repository packages. ('PKGBUILD' and '.install' hooks).
+    /// Audit Rust dependencies (`Cargo.lock`, `build.rs`, and `proc-macro` crates).
+    Cargo {
+        /// Path to `Cargo.toml` or workspace directory (defaults to `./Cargo.toml`).
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Skip `cargo fetch` and inspect only already-cached `.crate` archives.
+        #[arg(long)]
+        no_fetch: bool,
+    },
+    /// Audit Arch User Repository packages (`PKGBUILD` and `.install` hooks).
     Aur,
 }
 
@@ -187,5 +219,24 @@ mod tests {
 
         assert_eq!(cli.resolve_mode(), None);
         assert_eq!(cli.command_label(), "supply-chain-auditor");
+    }
+
+    #[test]
+    fn parses_audit_cargo_manifest_path_and_no_fetch_flags() {
+        let cli = Cli::try_parse_from([
+            "supply-chain-auditor",
+            "audit",
+            "cargo",
+            "--manifest-path",
+            "demo/Cargo.toml",
+            "--no-fetch",
+            "--dry-run",
+        ])
+        .expect("audit cargo flags should parse");
+
+        let opts = cli.cargo_options();
+        assert_eq!(opts.manifest_path, PathBuf::from("demo/Cargo.toml"));
+        assert!(!opts.run_fetch);
+        assert!(opts.dry_run);
     }
 }
