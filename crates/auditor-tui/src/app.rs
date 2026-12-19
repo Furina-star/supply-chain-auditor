@@ -38,19 +38,7 @@ pub struct AppState {
 impl AppState {
     /// Builds initial state, auto-expanding the first flagged package.
     pub fn new(report: AuditReport) -> Self {
-        let mut expanded = vec![false; report.packages.len()];
-        let mut selected_row = 0;
-
-        let initial_pkg = report
-            .packages
-            .iter()
-            .position(|pkg| pkg.finding_count() > 0 && !pkg.files.is_empty())
-            .or_else(|| report.packages.iter().position(|pkg| !pkg.files.is_empty()));
-
-        if let Some(pkg_idx) = initial_pkg {
-            expanded[pkg_idx] = true;
-            selected_row = pkg_idx + 1;
-        }
+        let (expanded, selected_row) = initial_selection(&report);
 
         Self {
             report,
@@ -62,6 +50,23 @@ impl AppState {
             status_message: None,
             should_quit: false,
         }
+    }
+
+    /// Replaces the active report after a background audit and resets selection.
+    pub fn apply_report(&mut self, report: AuditReport) {
+        let (expanded, selected_row) = initial_selection(&report);
+        let pkg_count = report.packages.len();
+        let finding_count = report.all_findings().count();
+
+        self.report = report;
+        self.active_pane = ActivePane::Tree;
+        self.expanded = expanded;
+        self.selected_row = selected_row;
+        self.diff_scroll = 0;
+        self.selected_finding = None;
+        self.status_message = Some(format!(
+            "Audit complete: {pkg_count} crates scanned, {finding_count} findings"
+        ));
     }
 
     /// Ordered list of currently visible package and file rows.
@@ -280,6 +285,25 @@ impl AppState {
         self.diff_scroll = 0;
         self.selected_finding = None;
     }
+}
+
+/// Default tree expansion and initial cursor row for an audit report.
+fn initial_selection(report: &AuditReport) -> (Vec<bool>, usize) {
+    let mut expanded = vec![false; report.packages.len()];
+    let mut selected_row = 0;
+
+    let initial_pkg = report
+        .packages
+        .iter()
+        .position(|pkg| pkg.finding_count() > 0 && !pkg.files.is_empty())
+        .or_else(|| report.packages.iter().position(|pkg| !pkg.files.is_empty()));
+
+    if let Some(pkg_idx) = initial_pkg {
+        expanded[pkg_idx] = true;
+        selected_row = pkg_idx + 1;
+    }
+
+    (expanded, selected_row)
 }
 
 /// Visual row offset of each anchored finding in a file's rendered diff.
@@ -506,5 +530,32 @@ mod tests {
         assert!(state.visible_rows().is_empty());
         assert_eq!(state.active_file(), None);
         assert!(!state.should_quit);
+    }
+
+    #[test]
+    fn apply_report_replaces_loading_placeholder_and_expands_first_flagged_crate() {
+        let placeholder = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo --dry-run".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut state = AppState::new(placeholder);
+        assert!(state.visible_rows().is_empty());
+
+        let loaded =
+            demo::build_report(AuditMode::Cargo, "audit cargo --dry-run".to_string(), true);
+        state.apply_report(loaded);
+
+        assert!(state.expanded[0]);
+        assert_eq!(state.selected_row, 1);
+        assert_eq!(
+            state.active_file().map(|f| f.path.as_str()),
+            Some("build.rs")
+        );
+        assert!(state.status_message.is_some());
     }
 }
