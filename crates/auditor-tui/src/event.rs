@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use auditor_core::model::AuditReport;
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
 use tokio::sync::mpsc;
 
 // Poll slice so the reader thread notices the shutdown flag promptly.
@@ -16,6 +16,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[derive(Debug)]
 pub enum AppEvent {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Resize,
     AuditComplete(Box<AuditReport>),
     AuditFailed(String),
@@ -52,6 +53,7 @@ impl EventHandler {
                 let mapped = match ev {
                     // Ignore key release/repeat noise on Windows terminals.
                     Event::Key(key) if key.kind == KeyEventKind::Press => Some(AppEvent::Key(key)),
+                    Event::Mouse(mouse) => Some(AppEvent::Mouse(mouse)),
                     Event::Resize(_, _) => Some(AppEvent::Resize),
                     _ => None,
                 };
@@ -77,6 +79,11 @@ impl EventHandler {
     /// Waits asynchronously for the next terminal event.
     pub async fn next(&mut self) -> Option<AppEvent> {
         self.rx.recv().await
+    }
+
+    /// Drains already-queued events so bursts can be coalesced before redrawing.
+    pub fn try_recv(&mut self) -> Option<AppEvent> {
+        self.rx.try_recv().ok()
     }
 }
 

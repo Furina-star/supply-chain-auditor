@@ -7,6 +7,7 @@ mod event;
 mod theme;
 mod ui;
 
+use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
@@ -14,6 +15,8 @@ use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
 use auditor_core::scoring::apply_report_score;
 use clap::{CommandFactory, Parser};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use crossterm::execute;
 
 use crate::app::AppState;
 use crate::cli::Cli;
@@ -105,6 +108,24 @@ async fn run_cargo_audit_async(options: CargoAuditOptions) -> Result<AuditReport
         .map_err(Into::into)
 }
 
+/// RAII guard that enables terminal mouse capture and always disables it on exit.
+struct MouseCaptureGuard;
+
+impl MouseCaptureGuard {
+    /// Enables crossterm mouse capture on stdout.
+    fn enable() -> io::Result<Self> {
+        execute!(io::stdout(), EnableMouseCapture)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for MouseCaptureGuard {
+    /// Restores normal terminal mouse handling before exiting alternate screen.
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
+}
+
 /// Enters alternate-screen mode, runs the event loop, and always restores the terminal.
 async fn run_tui(
     report: AuditReport,
@@ -112,7 +133,9 @@ async fn run_tui(
     theme: &Theme,
 ) -> Result<AuditReport> {
     let mut terminal = ratatui::init();
+    let _mouse_guard = MouseCaptureGuard::enable().ok();
     let result = tui_event_loop(&mut terminal, report, cargo_options, theme).await;
+    drop(_mouse_guard);
     ratatui::restore();
     result
 }
@@ -140,28 +163,48 @@ async fn tui_event_loop(
         drop(event_tx);
     }
 
+    let mut dirty = true;
     loop {
-        terminal.draw(|frame| ui::render(frame, &app, theme))?;
+        if dirty {
+            terminal.draw(|frame| ui::render(frame, &mut app, theme))?;
+            dirty = false;
+        }
 
-        let Some(event) = events.next().await else {
+        let Some(first_event) = events.next().await else {
             break;
         };
 
-        match event {
-            AppEvent::Key(key) => {
-                app.handle_key(key);
-                if app.should_quit {
-                    break;
+        // Process the waking event plus any already-queued burst before redrawing once.
+        let mut next_event = Some(first_event);
+        while let Some(event) = next_event {
+            match event {
+                AppEvent::Key(key) => {
+                    app.handle_key(key);
+                    dirty = true;
+                    if app.should_quit {
+                        break;
+                    }
+                }
+                AppEvent::Mouse(mouse) => {
+                    dirty |= app.handle_mouse(mouse);
+                }
+                // Resize wakes the loop so Ratatui automatically re-layouts on the next draw.
+                AppEvent::Resize => {
+                    dirty = true;
+                }
+                AppEvent::AuditComplete(scanned) => {
+                    app.apply_report(*scanned);
+                    dirty = true;
+                }
+                AppEvent::AuditFailed(message) => {
+                    return Err(anyhow!(message));
                 }
             }
-            // Resize wakes the loop so Ratatui automatically re-layouts on the next draw.
-            AppEvent::Resize => {}
-            AppEvent::AuditComplete(scanned) => {
-                app.apply_report(*scanned);
-            }
-            AppEvent::AuditFailed(message) => {
-                return Err(anyhow!(message));
-            }
+            next_event = events.try_recv();
+        }
+
+        if app.should_quit {
+            break;
         }
     }
 

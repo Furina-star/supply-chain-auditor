@@ -2,14 +2,31 @@
 
 use auditor_core::model::{AuditMode, DiffLine, DiffLineKind, FileAudit, Finding, Severity};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-use crate::app::{ActivePane, AppState};
+use crate::app::{
+    ActivePane, AppState, finding_markers, scrollbar_row_for_diff_row, total_diff_rows,
+};
 use crate::theme::Theme;
 use crate::ui::badge_text_style;
+
+/// Right-border track rectangle inside the diff frame, leaving corners intact.
+pub(super) fn scrollbar_rect(pane_area: Rect, enabled: bool) -> Rect {
+    if enabled && pane_area.width >= 12 && pane_area.height > 2 {
+        Rect {
+            x: pane_area.x + pane_area.width - 1,
+            y: pane_area.y + 1,
+            width: 1,
+            height: pane_area.height - 2,
+        }
+    } else {
+        Rect::default()
+    }
+}
 
 /// Renders the right-hand diff viewer with inline AST finding callouts.
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
@@ -22,10 +39,20 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         .map(|file| file.analyzer.header_tag())
         .unwrap_or("CLEAN");
 
-    let right_label = if focused {
-        format!(" {analyzer_tag} ")
+    let inner_height = area.height.saturating_sub(2);
+    let total_rows = app.active_file().map(total_diff_rows).unwrap_or(0);
+    let pct_prefix = if total_rows > inner_height && inner_height > 0 {
+        let max_scroll = usize::from(total_rows.saturating_sub(inner_height)).max(1);
+        let pct = (usize::from(app.diff_scroll) * 100 / max_scroll).min(100);
+        format!("{pct}% · ")
     } else {
-        format!(" {analyzer_tag} · TAB ")
+        String::new()
+    };
+
+    let right_label = if focused {
+        format!(" {pct_prefix}{analyzer_tag} ")
+    } else {
+        format!(" {pct_prefix}{analyzer_tag} · TAB ")
     };
 
     let block = Block::default()
@@ -80,6 +107,157 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         .scroll((app.diff_scroll, 0));
 
     frame.render_widget(paragraph, inner);
+
+    let scrollbar = scrollbar_rect(area, true);
+    if scrollbar.width > 0 {
+        let track_h = usize::from(scrollbar.height);
+        // Aggregate findings landing on the same track cell to track severity, count, and focus.
+        let mut track_markers: Vec<Option<TrackMarker>> = vec![None; track_h];
+        for marker in finding_markers(file) {
+            let y = usize::from(scrollbar_row_for_diff_row(
+                marker.row,
+                total_rows,
+                scrollbar.height,
+            ));
+            let is_selected = app.selected_finding == Some(marker.finding_idx);
+            match &mut track_markers[y] {
+                None => {
+                    track_markers[y] = Some(TrackMarker {
+                        severity: marker.severity,
+                        count: 1,
+                        is_selected,
+                    });
+                }
+                Some(entry) => {
+                    entry.severity = entry.severity.max(marker.severity);
+                    entry.count += 1;
+                    entry.is_selected |= is_selected;
+                }
+            }
+        }
+
+        render_border_scrollbar(
+            frame.buffer_mut(),
+            scrollbar,
+            usize::from(total_rows),
+            usize::from(inner.height),
+            usize::from(app.diff_scroll),
+            &track_markers,
+            focused,
+            theme,
+        );
+    }
+}
+
+/// Aggregated finding marker state for one scrollbar track cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackMarker {
+    severity: Severity,
+    count: usize,
+    is_selected: bool,
+}
+
+/// Draws a 1-column overview scrollbar along the diff pane's right border.
+#[allow(clippy::too_many_arguments)]
+fn render_border_scrollbar(
+    buf: &mut Buffer,
+    area: Rect,
+    total_rows: usize,
+    viewport_height: usize,
+    scroll_offset: usize,
+    track_markers: &[Option<TrackMarker>],
+    focused: bool,
+    theme: &Theme,
+) {
+    let track_h = usize::from(area.height);
+    if track_h == 0 || area.width == 0 {
+        return;
+    }
+
+    let total = total_rows.max(1);
+    let view = viewport_height.max(1);
+    let (thumb_start, thumb_end) = if total <= view {
+        (0, track_h)
+    } else {
+        let max_scroll = total - view;
+        let thumb_len = ((view * track_h) / total).clamp(1, track_h);
+        let max_thumb_start = track_h - thumb_len;
+        let start = (scroll_offset.min(max_scroll) * max_thumb_start / max_scroll.max(1))
+            .min(max_thumb_start);
+        (start, start + thumb_len)
+    };
+
+    let border_color = if focused { theme.accent } else { theme.border };
+    let thumb_fg = if focused {
+        theme.accent
+    } else {
+        theme.accent_dim
+    };
+
+    for y in 0..track_h {
+        let marker = track_markers.get(y).copied().flatten();
+        let in_thumb = y >= thumb_start && y < thumb_end;
+        let cell = &mut buf[(area.x, area.y + y as u16)];
+
+        match (marker, in_thumb) {
+            (Some(m), true) => {
+                let glyph = marker_glyph(m);
+                let style = if theme.no_color {
+                    Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else {
+                    Style::default()
+                        .fg(marker_color(m.severity, theme))
+                        .bg(theme.selection_bg)
+                        .add_modifier(Modifier::BOLD)
+                };
+                cell.set_symbol(glyph).set_style(style);
+            }
+            (Some(m), false) => {
+                let glyph = marker_glyph(m);
+                let style = if theme.no_color {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(marker_color(m.severity, theme))
+                        .bg(theme.bg)
+                        .add_modifier(Modifier::BOLD)
+                };
+                cell.set_symbol(glyph).set_style(style);
+            }
+            (None, true) => {
+                let style = if theme.no_color {
+                    Style::default().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::default().fg(thumb_fg).bg(theme.bg)
+                };
+                cell.set_symbol("█").set_style(style);
+            }
+            (None, false) => {
+                cell.set_symbol("│")
+                    .set_style(Style::default().fg(border_color).bg(theme.bg));
+            }
+        }
+    }
+}
+
+/// Selects heavy, double, or light horizontal tick for selected, clustered, or single findings.
+const fn marker_glyph(marker: TrackMarker) -> &'static str {
+    if marker.is_selected {
+        "━"
+    } else if marker.count > 1 {
+        "═"
+    } else {
+        "─"
+    }
+}
+
+/// Maps finding severity to its scrollbar marker color.
+fn marker_color(severity: Severity, theme: &Theme) -> Color {
+    match severity {
+        Severity::Critical => theme.crit,
+        Severity::High | Severity::Warn => theme.warn,
+        Severity::Info => theme.accent_dim,
+    }
 }
 
 /// Formats the top-left diff pane header with active package and file path.
@@ -177,8 +355,8 @@ fn render_diff_line<'a>(
     };
 
     let (gutter, gutter_color, num_color, code_fg) = match line_severity {
-        Some(Severity::Critical) => ("┃", theme.crit, theme.crit, theme.crit),
-        Some(Severity::High | Severity::Warn) => ("┃", theme.warn, theme.warn, theme.warn),
+        Some(Severity::Critical) => ("▎", theme.crit, theme.crit, theme.crit),
+        Some(Severity::High | Severity::Warn) => ("▎", theme.warn, theme.warn, theme.warn),
         Some(Severity::Info) | None => match line.kind {
             DiffLineKind::Added => ("▎", theme.clean, theme.fg_muted, theme.clean),
             DiffLineKind::Removed => ("▎", theme.crit, theme.fg_muted, theme.crit),
@@ -220,38 +398,31 @@ fn push_callout_lines<'a>(
     let indent = if pane_width >= 48 { "       " } else { "  " };
     // Reserve columns for borders and clamp cleanly on narrow terminals.
     let box_inner = pane_width.saturating_sub(indent.len() + 3).max(10);
+    let horizontal = "─".repeat(box_inner);
 
-    let (tl, h_glyph, tr, v_glyph, bl, br, border_style, prefix_len, msg_style) = if is_selected {
+    let (border_style, prefix_len, msg_style, prefix_span) = if is_selected {
         (
-            "┏",
-            "━",
-            "┓",
-            "┃",
-            "┗",
-            "┛",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
             2usize,
             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            Span::styled(
+                "▸ ",
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
         )
     } else {
         (
-            "╭",
-            "─",
-            "╮",
-            "│",
-            "╰",
-            "╯",
             Style::default().fg(accent),
             1usize,
             Style::default().fg(theme.fg),
+            Span::raw(" "),
         )
     };
-    let horizontal = h_glyph.repeat(box_inner);
 
     // Row 1: Top border.
     out.push(Line::from(vec![
         Span::raw(indent),
-        Span::styled(format!("{tl}{horizontal}{tr}"), border_style),
+        Span::styled(format!("╭{horizontal}╮"), border_style),
     ]));
 
     // Row 2: Text-only severity badge + truncated message padded to the right border.
@@ -263,28 +434,19 @@ fn push_callout_lines<'a>(
     let used = prefix_len + badge_len + 2 + msg_len;
     let right_pad = " ".repeat(box_inner.saturating_sub(used));
 
-    let prefix_span = if is_selected {
-        Span::styled(
-            "▸ ",
-            Style::default().fg(accent).add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::raw(" ")
-    };
-
     out.push(Line::from(vec![
         Span::raw(indent),
-        Span::styled(v_glyph, border_style),
+        Span::styled("│", border_style),
         prefix_span,
         Span::styled(badge_text, badge_text_style(accent, theme)),
         Span::styled(format!("  {msg}{right_pad}"), msg_style),
-        Span::styled(v_glyph, border_style),
+        Span::styled("│", border_style),
     ]));
 
     // Row 3: Bottom border.
     out.push(Line::from(vec![
         Span::raw(indent),
-        Span::styled(format!("{bl}{horizontal}{br}"), border_style),
+        Span::styled(format!("╰{horizontal}╯"), border_style),
     ]));
 }
 
@@ -339,12 +501,12 @@ mod tests {
         assert_eq!(line_1.spans[0].style.fg, Some(theme.clean));
         assert_eq!(line_1.spans[3].style.fg, Some(theme.clean));
 
-        // Critical finding line 4 uses heavy severity gutter and crit foreground.
+        // Critical finding line 4 uses uniform thin left-aligned gutter and crit foreground.
         let line_4 = lines
             .iter()
             .find(|l| line_text(l).contains("TcpStream::connect"))
             .expect("line 4 should be present");
-        assert_eq!(line_4.spans[0].content.as_ref(), "┃");
+        assert_eq!(line_4.spans[0].content.as_ref(), "▎");
         assert_eq!(line_4.spans[0].style.fg, Some(theme.crit));
         assert_eq!(line_4.spans[3].style.fg, Some(theme.crit));
     }
@@ -358,14 +520,227 @@ mod tests {
         let lines = build_diff_lines(build_rs, Some(0), 80, &theme);
         assert_eq!(lines.len(), usize::from(total_diff_rows(build_rs)));
 
-        let rendered: Vec<String> = lines.iter().map(line_text).collect();
+        // No callout span should carry opaque background fills.
+        for line in &lines {
+            for span in &line.spans {
+                assert_ne!(span.style.bg, Some(theme.crit_bg));
+                assert_ne!(span.style.bg, Some(theme.warn_bg));
+                assert_ne!(span.style.bg, Some(theme.crit));
+                assert_ne!(span.style.bg, Some(theme.warn));
+            }
+        }
 
-        // Finding 0 is selected: heavy frame and pointer prefix.
-        assert!(rendered.iter().any(|l| l.contains('┏')));
-        assert!(rendered.iter().any(|l| l.contains("▸ [R-RS02 CRITICAL]")));
+        // Finding 0 is selected: transparent rounded border, pointer prefix, bold message.
+        let selected_line = lines
+            .iter()
+            .find(|l| line_text(l).contains("▸ [R-RS02 CRITICAL]"))
+            .expect("selected callout row should be present");
+        assert!(
+            selected_line.spans[4]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
 
-        // Finding 1 is unselected: rounded frame without pointer prefix.
-        assert!(rendered.iter().any(|l| l.contains('╭')));
-        assert!(rendered.iter().any(|l| l.contains("│ [R-RS01 CRITICAL]")));
+        // Finding 1 is unselected: rounded frame without pointer prefix or bold message.
+        let unselected_line = lines
+            .iter()
+            .find(|l| line_text(l).contains("│ [R-RS01 CRITICAL]"))
+            .expect("unselected callout row should be present");
+        assert!(
+            !unselected_line.spans[4]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(lines.iter().all(|l| !line_text(l).contains('┏')));
+        assert!(lines.iter().any(|l| line_text(l).contains('╭')));
+    }
+
+    #[test]
+    fn right_scrollbar_renders_thumb_track_and_colored_finding_markers() {
+        use auditor_core::model::{
+            AnalyzerKind, AuditReport, Decision, DiffHunk, PackageAudit, RiskBand,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let lines: Vec<DiffLine> = (1..=60)
+            .map(|n| DiffLine {
+                old_line: None,
+                new_line: Some(n),
+                kind: DiffLineKind::Added,
+                content: format!("line {n}"),
+            })
+            .collect();
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 80,
+            risk_band: RiskBand::High,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "demo".to_string(),
+                old_version: None,
+                new_version: "1.0.0".to_string(),
+                dependency_path: vec![],
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "build.rs".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: vec![DiffHunk {
+                        header: "@@ -0,0 +1,60 @@".to_string(),
+                        lines,
+                    }],
+                    findings: vec![
+                        Finding {
+                            rule_id: "R-RS02".to_string(),
+                            severity: Severity::Critical,
+                            analyzer: AnalyzerKind::SynAst,
+                            line: Some(5),
+                            message: "crit".to_string(),
+                        },
+                        Finding {
+                            rule_id: "R-RS01".to_string(),
+                            severity: Severity::Warn,
+                            analyzer: AnalyzerKind::SynAst,
+                            line: Some(30),
+                            message: "cluster-a".to_string(),
+                        },
+                        Finding {
+                            rule_id: "R-RS01".to_string(),
+                            severity: Severity::Critical,
+                            analyzer: AnalyzerKind::SynAst,
+                            line: Some(30),
+                            message: "cluster-b".to_string(),
+                        },
+                        Finding {
+                            rule_id: "R-RS03".to_string(),
+                            severity: Severity::Warn,
+                            analyzer: AnalyzerKind::SynAst,
+                            line: Some(55),
+                            message: "warn".to_string(),
+                        },
+                    ],
+                }],
+            }],
+        };
+
+        let theme = Theme::default();
+        let mut app = AppState::new(report);
+        app.active_pane = ActivePane::Diff;
+        app.selected_finding = Some(0);
+
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("diff pane should render");
+        let buf = terminal.backend().buffer();
+
+        // Rounded right corners stay intact while scrollbar replaces the vertical border.
+        assert_eq!(buf[(59, 0)].symbol(), "╮");
+        assert_eq!(buf[(59, 19)].symbol(), "╯");
+        // Diff content starts flush against the left inner edge with no wasted gutter.
+        assert_eq!(buf[(1, 1)].symbol(), " ");
+        assert_eq!(buf[(2, 1)].symbol(), "@");
+
+        let mut saw_selected_inside_thumb = false;
+        let mut saw_cluster_outside_thumb = false;
+        let mut saw_warn_outside_thumb = false;
+        let mut saw_thumb = false;
+        let mut saw_track = false;
+
+        for y in 1..19 {
+            let cell = &buf[(59, y)];
+            match cell.symbol() {
+                "━" if cell.fg == theme.crit && cell.bg == theme.selection_bg => {
+                    saw_selected_inside_thumb = true;
+                }
+                "═" if cell.fg == theme.crit && cell.bg == theme.bg => {
+                    saw_cluster_outside_thumb = true;
+                }
+                "─" if cell.fg == theme.warn && cell.bg == theme.bg => {
+                    saw_warn_outside_thumb = true;
+                }
+                "█" if cell.fg == theme.accent => saw_thumb = true,
+                "│" if cell.fg == theme.accent => saw_track = true,
+                _ => {}
+            }
+        }
+
+        assert!(saw_selected_inside_thumb);
+        assert!(saw_cluster_outside_thumb);
+        assert!(saw_warn_outside_thumb);
+        assert!(saw_thumb);
+        assert!(saw_track);
+    }
+
+    #[test]
+    fn scrollbar_handles_large_2000_line_file_and_narrow_width_without_panicking() {
+        use auditor_core::model::{
+            AnalyzerKind, AuditReport, Decision, DiffHunk, PackageAudit, RiskBand,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let lines: Vec<DiffLine> = (1..=2000)
+            .map(|n| DiffLine {
+                old_line: None,
+                new_line: Some(n),
+                kind: DiffLineKind::Added,
+                content: format!("let x_{n} = {n};"),
+            })
+            .collect();
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 50,
+            risk_band: RiskBand::Medium,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "huge".to_string(),
+                old_version: None,
+                new_version: "1.0.0".to_string(),
+                dependency_path: vec![],
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "lib.rs".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: vec![DiffHunk {
+                        header: "@@ -0,0 +1,2000 @@".to_string(),
+                        lines,
+                    }],
+                    findings: vec![Finding {
+                        rule_id: "R-RS01".to_string(),
+                        severity: Severity::Critical,
+                        analyzer: AnalyzerKind::SynAst,
+                        line: Some(1500),
+                        message: "late finding".to_string(),
+                    }],
+                }],
+            }],
+        };
+
+        let theme = Theme::default();
+        let mut app = AppState::new(report);
+        app.diff_scroll = 1200;
+
+        let sb_narrow = scrollbar_rect(Rect::new(0, 0, 11, 20), true);
+        assert_eq!(sb_narrow.width, 0);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("large diff pane should render");
     }
 }
