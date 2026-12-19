@@ -9,8 +9,9 @@ mod ui;
 
 use std::process::ExitCode;
 
-use anyhow::Result;
-use auditor_core::model::{AuditReport, Decision, RiskBand};
+use anyhow::{Context, Result};
+use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
+use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
 use auditor_core::scoring::apply_report_score;
 use clap::{CommandFactory, Parser};
 
@@ -49,6 +50,8 @@ async fn run(args: &Cli) -> Result<ExitCode> {
 
     let report = if args.demo.is_some() {
         demo::build_report(mode, args.command_label(), args.dry_run)
+    } else if mode == AuditMode::Cargo {
+        run_cargo_audit_async(args.cargo_options()).await?
     } else {
         let mut empty = AuditReport {
             mode,
@@ -75,6 +78,14 @@ async fn run(args: &Cli) -> Result<ExitCode> {
     } else {
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// Runs the blocking Cargo audit engine on Tokio's blocking pool.
+async fn run_cargo_audit_async(options: CargoAuditOptions) -> Result<AuditReport> {
+    tokio::task::spawn_blocking(move || audit_cargo(&options))
+        .await
+        .context("Cargo audit worker task panicked")?
+        .map_err(Into::into)
 }
 
 /// Enters alternate-screen mode, runs the event loop, and always restores the terminal.
