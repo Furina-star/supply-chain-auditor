@@ -1,10 +1,45 @@
 //! Interactive TUI state machine for pane focus, tree navigation, diff scrolling, and decisions.
 
-use auditor_core::model::{AuditReport, Decision, FileAudit, Finding, PackageAudit};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
+
+use auditor_core::model::{AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::widgets::ListState;
 
 /// Visual row height occupied by each inline AST callout card in the diff pane.
 pub const CALLOUT_ROWS: u16 = 3;
+
+// Lines scrolled per mouse wheel tick inside the diff pane.
+pub const DIFF_SCROLL_LINES: u16 = 3;
+
+// Minimum interval between consecutive same-direction tree scroll ticks.
+const TREE_SCROLL_COOLDOWN: Duration = Duration::from_millis(45);
+
+// Cached screen rectangles updated on each render pass for mouse hit-testing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutAreas {
+    pub tree_pane: Rect,
+    pub tree_inner: Rect,
+    pub diff_pane: Rect,
+    pub diff_inner: Rect,
+    pub diff_scrollbar: Rect,
+}
+
+// Anchored finding location within a file's rendered diff rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FindingMarker {
+    pub row: u16,
+    pub severity: Severity,
+    pub finding_idx: usize,
+}
+
+// Direction of the most recent tree wheel scroll tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollDir {
+    Up,
+    Down,
+}
 
 /// Which of the two main panes currently recieves 'j'/'k' and 'Enter' input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,10 +70,19 @@ pub struct AppState {
     pub expanded: Vec<bool>,
     /// Cursor position inside the flattened 'visible_rows()' list.
     pub selected_row: usize,
+    // Persistent Ratatui list state so scroll offset survives redraws.
+    pub tree_state: ListState,
     /// Vertical scroll offset (in terminal rows) for the right diff pane.
     pub diff_scroll: u16,
     /// Active finding index for 'n'/'N' navigation inside the current file.
     pub selected_finding: Option<usize>,
+    // Cached pane geometry from the last frame for mouse routing.
+    pub layout: LayoutAreas,
+    // Pane currently underneath the mouse cursor, used for edge-triggered hover focus.
+    pub hovered_pane: Option<ActivePane>,
+    // Whether the user is actively dragging the diff overview scrollbar.
+    pub dragging_scrollbar: bool,
+    last_tree_scroll: Option<(Instant, ScrollDir)>,
     /// Transient feedback banner (for example, why one-key approve was blocked).
     pub status_message: Option<String>,
     /// Set to 'true' when the user aborts or finishes the session,
@@ -49,14 +93,21 @@ impl AppState {
     /// Initializes TUI state, auto-expanding the first flagged package for immediate review.
     pub fn new(report: AuditReport) -> Self {
         let (expanded, selected_row) = initial_selection(&report);
+        let mut tree_state = ListState::default();
+        tree_state.select(Some(selected_row));
 
         Self {
             report,
             active_pane: ActivePane::Tree,
             expanded,
             selected_row,
+            tree_state,
             diff_scroll: 0,
             selected_finding: None,
+            layout: LayoutAreas::default(),
+            hovered_pane: None,
+            dragging_scrollbar: false,
+            last_tree_scroll: None,
             status_message: None,
             should_quit: false,
         }
@@ -67,13 +118,18 @@ impl AppState {
         let (expanded, selected_row) = initial_selection(&report);
         let pkg_count = report.packages.len();
         let finding_count = report.all_findings().count();
+        let mut tree_state = ListState::default();
+        tree_state.select(Some(selected_row));
 
         self.report = report;
         self.active_pane = ActivePane::Tree;
         self.expanded = expanded;
         self.selected_row = selected_row;
+        self.tree_state = tree_state;
         self.diff_scroll = 0;
         self.selected_finding = None;
+        self.dragging_scrollbar = false;
+        self.last_tree_scroll = None;
         self.status_message = Some(format!(
             "Audit complete: {pkg_count} crates scanned, {finding_count} findings"
         ));
@@ -133,12 +189,24 @@ impl AppState {
             self.abort();
             return;
         }
+        if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.page_down();
+            return;
+        }
+        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.page_up();
+            return;
+        }
 
         match key.code {
             KeyCode::Char('x') | KeyCode::Esc => self.abort(),
             KeyCode::Tab => self.toggle_pane(),
             KeyCode::Char('j') | KeyCode::Down => self.move_down(),
             KeyCode::Char('k') | KeyCode::Up => self.move_up(),
+            KeyCode::PageDown => self.page_down(),
+            KeyCode::PageUp => self.page_up(),
+            KeyCode::Home | KeyCode::Char('g') => self.jump_top(),
+            KeyCode::End | KeyCode::Char('G') => self.jump_bottom(),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if self.active_pane == ActivePane::Tree {
                     self.toggle_expand();
@@ -149,6 +217,316 @@ impl AppState {
             KeyCode::Char('a') => self.approve_selected(),
             KeyCode::Char('Q') => self.quarantine_selected(),
             _ => {}
+        }
+    }
+
+    // Dispatches a mouse event using the current monotonic timestamp.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        self.handle_mouse_at(mouse, Instant::now())
+    }
+
+    // Dispatches a mouse event and returns true when rendered state changed.
+    pub fn handle_mouse_at(&mut self, mouse: MouseEvent, now: Instant) -> bool {
+        let col = mouse.column;
+        let row = mouse.row;
+
+        match mouse.kind {
+            MouseEventKind::Moved => {
+                let new_hover = pane_at(col, row, self.layout);
+                if new_hover == self.hovered_pane {
+                    return false;
+                }
+                self.hovered_pane = new_hover;
+                // Only switch focus on boundary crossing so Tab is not fought by cursor jitter.
+                if let Some(pane) = new_hover
+                    && !self.dragging_scrollbar
+                    && self.active_pane != pane
+                {
+                    self.active_pane = pane;
+                    return true;
+                }
+                false
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.status_message = None;
+                if self.is_in_diff_scrollbar_hitbox(col, row) {
+                    self.active_pane = ActivePane::Diff;
+                    self.hovered_pane = Some(ActivePane::Diff);
+                    self.dragging_scrollbar = true;
+                    let track_y = row.saturating_sub(self.layout.diff_scrollbar.y);
+                    self.click_scrollbar_at(track_y);
+                    return true;
+                }
+
+                if rect_contains(self.layout.tree_inner, col, row) {
+                    self.active_pane = ActivePane::Tree;
+                    self.hovered_pane = Some(ActivePane::Tree);
+                    if let Some(clicked_row) = self.hit_test_tree_row(row) {
+                        let is_package = matches!(
+                            self.visible_rows().get(clicked_row),
+                            Some(TreeRow::Package { .. })
+                        );
+                        if clicked_row == self.selected_row && is_package {
+                            self.toggle_expand();
+                        } else {
+                            self.select_row(clicked_row);
+                        }
+                    }
+                    return true;
+                }
+
+                if let Some(pane) = pane_at(col, row, self.layout) {
+                    self.hovered_pane = Some(pane);
+                    if self.active_pane != pane {
+                        self.active_pane = pane;
+                        return true;
+                    }
+                }
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if !self.dragging_scrollbar || self.layout.diff_scrollbar.height == 0 {
+                    return false;
+                }
+                let prev = self.diff_scroll;
+                let sb = self.layout.diff_scrollbar;
+                let clamped_row = row.clamp(sb.y, sb.y + sb.height - 1);
+                let track_y = clamped_row - sb.y;
+                if let Some(file) = self.active_file() {
+                    let total_rows = total_diff_rows(file);
+                    let viewport = self.effective_diff_viewport();
+                    self.diff_scroll =
+                        diff_scroll_for_scrollbar_y(track_y, sb.height, total_rows, viewport);
+                }
+                self.diff_scroll != prev
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.dragging_scrollbar = false;
+                false
+            }
+            MouseEventKind::ScrollUp => self.handle_scroll(col, row, ScrollDir::Up, now),
+            MouseEventKind::ScrollDown => self.handle_scroll(col, row, ScrollDir::Down, now),
+            _ => false,
+        }
+    }
+
+    // Returns the largest valid vertical scroll offset for the active diff file.
+    pub fn max_diff_scroll(&self) -> u16 {
+        let total = self.active_file().map(total_diff_rows).unwrap_or(0);
+        if self.layout.diff_inner.height > 0 {
+            total.saturating_sub(self.layout.diff_inner.height)
+        } else {
+            total.saturating_sub(1)
+        }
+    }
+
+    // Keeps diff scroll within valid bounds after resizes or file switches.
+    pub fn clamp_diff_scroll(&mut self) {
+        self.diff_scroll = self.diff_scroll.min(self.max_diff_scroll());
+    }
+
+    // Returns true when (col, row) lands on the forgiving right-border diff scrollbar hitbox.
+    fn is_in_diff_scrollbar_hitbox(&self, col: u16, row: u16) -> bool {
+        let sb = self.layout.diff_scrollbar;
+        sb.width > 0
+            && sb.height > 0
+            && col >= sb.x.saturating_sub(1)
+            && col <= sb.x
+            && row >= sb.y
+            && row < sb.y.saturating_add(sb.height)
+    }
+
+    // Returns the visual line height occupied by one visible tree row.
+    pub fn tree_row_height(&self, row: TreeRow) -> usize {
+        match row {
+            TreeRow::Package { pkg_idx }
+                if self.expanded.get(pkg_idx).copied().unwrap_or(false)
+                    && !self.report.packages[pkg_idx].dependency_path.is_empty() =>
+            {
+                2
+            }
+            _ => 1,
+        }
+    }
+
+    // Returns the viewport height used for scrollbar scrubbing calculations.
+    fn effective_diff_viewport(&self) -> u16 {
+        if self.layout.diff_inner.height > 0 {
+            self.layout.diff_inner.height
+        } else {
+            1
+        }
+    }
+
+    // Handles a click on track row `track_y` by jumping to a marker or scrubbing proportionally.
+    fn click_scrollbar_at(&mut self, track_y: u16) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let track_height = self.layout.diff_scrollbar.height;
+        let total_rows = total_diff_rows(file);
+        let viewport = self.effective_diff_viewport();
+        let markers = finding_markers(file);
+
+        let hit_marker = markers
+            .iter()
+            .filter(|m| scrollbar_row_for_diff_row(m.row, total_rows, track_height) == track_y)
+            .max_by_key(|m| (m.severity, self.selected_finding == Some(m.finding_idx)))
+            .copied();
+
+        if let Some(marker) = hit_marker {
+            self.selected_finding = Some(marker.finding_idx);
+            self.diff_scroll = self.finding_jump_scroll(marker.row);
+        } else {
+            self.diff_scroll =
+                diff_scroll_for_scrollbar_y(track_y, track_height, total_rows, viewport);
+        }
+    }
+
+    // Computes a clamped scroll offset placing a finding near the upper third of the viewport.
+    fn finding_jump_scroll(&self, finding_row: u16) -> u16 {
+        let viewport = self.layout.diff_inner.height;
+        if viewport == 0 {
+            return finding_row.saturating_sub(1);
+        }
+        let top_margin = viewport.saturating_sub(1 + CALLOUT_ROWS) / 3;
+        finding_row
+            .saturating_sub(top_margin)
+            .min(self.max_diff_scroll())
+    }
+
+    // Resolves a terminal row inside the tree pane into an index in `visible_rows()`.
+    fn hit_test_tree_row(&self, term_row: u16) -> Option<usize> {
+        let rows = self.visible_rows();
+        let offset = self.tree_state.offset();
+        let target_y = usize::from(term_row.saturating_sub(self.layout.tree_inner.y));
+        let mut cursor_y = 0usize;
+
+        for (idx, row) in rows.iter().enumerate().skip(offset) {
+            let item_h = self.tree_row_height(*row);
+            if target_y < cursor_y + item_h {
+                return Some(idx);
+            }
+            cursor_y += item_h;
+        }
+        None
+    }
+
+    // Moves the tree cursor to `row_idx` and resets diff scroll when switching files.
+    fn select_row(&mut self, row_idx: usize) {
+        let row_count = self.visible_rows().len();
+        if row_count == 0 {
+            return;
+        }
+        let prev_file = self.active_file_indices();
+        self.selected_row = row_idx.min(row_count - 1);
+        self.tree_state.select(Some(self.selected_row));
+        if self.active_file_indices() != prev_file {
+            self.reset_diff_view();
+        }
+    }
+
+    // Routes mouse wheel ticks to the hovered pane with burst cooldown in the tree pane.
+    fn handle_scroll(&mut self, col: u16, row: u16, dir: ScrollDir, now: Instant) -> bool {
+        let target = pane_at(col, row, self.layout).unwrap_or(self.active_pane);
+        let focus_changed = self.active_pane != target;
+        self.active_pane = target;
+        self.hovered_pane = Some(target);
+
+        match target {
+            ActivePane::Tree => {
+                // Cooldown suppresses synthetic multi-tick bursts while allowing instant reversal.
+                if let Some((prev_time, prev_dir)) = self.last_tree_scroll
+                    && prev_dir == dir
+                    && now.saturating_duration_since(prev_time) < TREE_SCROLL_COOLDOWN
+                {
+                    return focus_changed;
+                }
+                self.last_tree_scroll = Some((now, dir));
+                let prev_row = self.selected_row;
+                match dir {
+                    ScrollDir::Up => self.move_up(),
+                    ScrollDir::Down => self.move_down(),
+                }
+                focus_changed || self.selected_row != prev_row
+            }
+            ActivePane::Diff => {
+                let prev_scroll = self.diff_scroll;
+                self.status_message = None;
+                match dir {
+                    ScrollDir::Up => {
+                        self.diff_scroll = self.diff_scroll.saturating_sub(DIFF_SCROLL_LINES);
+                    }
+                    ScrollDir::Down => {
+                        let max_scroll = self.max_diff_scroll();
+                        self.diff_scroll = self
+                            .diff_scroll
+                            .saturating_add(DIFF_SCROLL_LINES)
+                            .min(max_scroll);
+                    }
+                }
+                focus_changed || self.diff_scroll != prev_scroll
+            }
+        }
+    }
+
+    // Returns the number of rows moved by PageUp/PageDown/Ctrl+U/Ctrl+D.
+    fn page_step(&self) -> u16 {
+        match self.active_pane {
+            ActivePane::Tree => 10,
+            ActivePane::Diff => (self.layout.diff_inner.height / 2).max(10),
+        }
+    }
+
+    // Scrolls or moves selection downward by one page.
+    pub fn page_down(&mut self) {
+        self.status_message = None;
+        let step = self.page_step();
+        match self.active_pane {
+            ActivePane::Tree => {
+                let target = self.selected_row.saturating_add(usize::from(step));
+                self.select_row(target);
+            }
+            ActivePane::Diff => {
+                let max_scroll = self.max_diff_scroll();
+                self.diff_scroll = self.diff_scroll.saturating_add(step).min(max_scroll);
+            }
+        }
+    }
+
+    // Scrolls or moves selection upward by one page.
+    pub fn page_up(&mut self) {
+        self.status_message = None;
+        let step = self.page_step();
+        match self.active_pane {
+            ActivePane::Tree => {
+                let target = self.selected_row.saturating_sub(usize::from(step));
+                self.select_row(target);
+            }
+            ActivePane::Diff => {
+                self.diff_scroll = self.diff_scroll.saturating_sub(step);
+            }
+        }
+    }
+
+    // Jumps to the top of the currently focused pane.
+    pub fn jump_top(&mut self) {
+        self.status_message = None;
+        match self.active_pane {
+            ActivePane::Tree => self.select_row(0),
+            ActivePane::Diff => self.diff_scroll = 0,
+        }
+    }
+
+    // Jumps to the bottom of the currently focused pane.
+    pub fn jump_bottom(&mut self) {
+        self.status_message = None;
+        match self.active_pane {
+            ActivePane::Tree => {
+                let last = self.visible_rows().len().saturating_sub(1);
+                self.select_row(last);
+            }
+            ActivePane::Diff => self.diff_scroll = self.max_diff_scroll(),
         }
     }
 
@@ -170,18 +548,10 @@ impl AppState {
                 if row_count == 0 {
                     return;
                 }
-                let prev_file = self.active_file_indices();
-                self.selected_row = (self.selected_row + 1).min(row_count - 1);
-                if self.active_file_indices() != prev_file {
-                    self.reset_diff_view();
-                }
+                self.select_row((self.selected_row + 1).min(row_count - 1));
             }
             ActivePane::Diff => {
-                let max_scroll = self
-                    .active_file()
-                    .map(total_diff_rows)
-                    .unwrap_or(0)
-                    .saturating_sub(1);
+                let max_scroll = self.max_diff_scroll();
                 self.diff_scroll = self.diff_scroll.saturating_add(1).min(max_scroll);
             }
         }
@@ -192,11 +562,7 @@ impl AppState {
         self.status_message = None;
         match self.active_pane {
             ActivePane::Tree => {
-                let prev_file = self.active_file_indices();
-                self.selected_row = self.selected_row.saturating_sub(1);
-                if self.active_file_indices() != prev_file {
-                    self.reset_diff_view();
-                }
+                self.select_row(self.selected_row.saturating_sub(1));
             }
             ActivePane::Diff => {
                 self.diff_scroll = self.diff_scroll.saturating_sub(1);
@@ -251,8 +617,7 @@ impl AppState {
         };
 
         self.selected_finding = Some(next_idx);
-        // leave 1 line of context above the flagged source line when possible.
-        self.diff_scroll = offsets[next_idx].saturating_sub(1);
+        self.diff_scroll = self.finding_jump_scroll(offsets[next_idx]);
     }
 
     /// Marks the active package approved unless it contains blocking `CRITICAL` findings.
@@ -294,6 +659,28 @@ impl AppState {
     fn reset_diff_view(&mut self) {
         self.diff_scroll = 0;
         self.selected_finding = None;
+        self.dragging_scrollbar = false;
+    }
+}
+
+// Returns whether `(col, row)` falls inside `rect`.
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+// Identifies which main pane contains `(col, row)`.
+fn pane_at(col: u16, row: u16, layout: LayoutAreas) -> Option<ActivePane> {
+    if rect_contains(layout.tree_pane, col, row) {
+        Some(ActivePane::Tree)
+    } else if rect_contains(layout.diff_pane, col, row) {
+        Some(ActivePane::Diff)
+    } else {
+        None
     }
 }
 
@@ -316,10 +703,11 @@ fn initial_selection(report: &AuditReport) -> (Vec<bool>, usize) {
     (expanded, selected_row)
 }
 
-/// Computes the visual row index of each anchored finding inside a file's rendered diff.
-pub fn finding_scroll_offsets(file: &FileAudit) -> Vec<u16> {
-    let mut offsets = Vec::with_capacity(file.findings.len());
+// Computes the rendered diff row, severity, and index for every anchored finding.
+pub fn finding_markers(file: &FileAudit) -> Vec<FindingMarker> {
+    let mut markers = Vec::with_capacity(file.findings.len());
     let mut row: u16 = 0;
+    let mut finding_idx: usize = 0;
 
     for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
         if hunk_idx > 0 {
@@ -333,20 +721,54 @@ pub fn finding_scroll_offsets(file: &FileAudit) -> Vec<u16> {
             row = row.saturating_add(1);
 
             if let Some(new_line) = line.new_line {
-                let hits = file
-                    .findings
-                    .iter()
-                    .filter(|f| f.line == Some(new_line))
-                    .count();
-                for _ in 0..hits {
-                    offsets.push(code_row);
+                for finding in file.findings.iter().filter(|f| f.line == Some(new_line)) {
+                    markers.push(FindingMarker {
+                        row: code_row,
+                        severity: finding.severity,
+                        finding_idx,
+                    });
+                    finding_idx += 1;
                     row = row.saturating_add(CALLOUT_ROWS);
                 }
             }
         }
     }
 
-    offsets
+    markers
+}
+
+/// Computes the visual row index of each anchored finding inside a file's rendered diff.
+pub fn finding_scroll_offsets(file: &FileAudit) -> Vec<u16> {
+    finding_markers(file).into_iter().map(|m| m.row).collect()
+}
+
+// Projects a rendered diff row onto a vertical scrollbar track using wide integer math.
+pub fn scrollbar_row_for_diff_row(diff_row: u16, total_rows: u16, track_height: u16) -> u16 {
+    if track_height == 0 {
+        return 0;
+    }
+    let total = usize::from(total_rows).max(1);
+    let y = (usize::from(diff_row) * usize::from(track_height)) / total;
+    y.min(usize::from(track_height - 1)) as u16
+}
+
+// Maps a vertical scrollbar track row back to a clamped diff scroll offset.
+pub fn diff_scroll_for_scrollbar_y(
+    track_y: u16,
+    track_height: u16,
+    total_rows: u16,
+    viewport_height: u16,
+) -> u16 {
+    let max_scroll = total_rows.saturating_sub(viewport_height);
+    if max_scroll == 0 || track_height <= 1 || track_y == 0 {
+        return 0;
+    }
+    if track_y >= track_height - 1 {
+        return max_scroll;
+    }
+    let numerator = usize::from(track_y) * usize::from(max_scroll);
+    let denominator = usize::from(track_height - 1);
+    (numerator / denominator).min(usize::from(max_scroll)) as u16
 }
 
 /// Returns the total rendered row height of a file's hunks and inline finding callouts.
@@ -567,5 +989,374 @@ mod tests {
             Some("build.rs")
         );
         assert!(state.status_message.is_some());
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn standard_layout() -> LayoutAreas {
+        LayoutAreas {
+            tree_pane: Rect::new(0, 3, 38, 30),
+            tree_inner: Rect::new(1, 4, 36, 28),
+            diff_pane: Rect::new(38, 3, 82, 30),
+            diff_inner: Rect::new(39, 4, 80, 28),
+            diff_scrollbar: Rect::new(119, 4, 1, 28),
+        }
+    }
+
+    fn large_file_state(line_count: u32) -> AppState {
+        use auditor_core::model::{AnalyzerKind, DiffHunk, DiffLine, DiffLineKind, RiskBand};
+
+        let lines: Vec<DiffLine> = (1..=line_count)
+            .map(|n| DiffLine {
+                old_line: None,
+                new_line: Some(n),
+                kind: DiffLineKind::Added,
+                content: format!("let value_{n} = {n};"),
+            })
+            .collect();
+
+        let findings = vec![
+            Finding {
+                rule_id: "R-RS02".to_string(),
+                severity: Severity::Critical,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(500),
+                message: "critical finding".to_string(),
+            },
+            Finding {
+                rule_id: "R-RS03".to_string(),
+                severity: Severity::Warn,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(1500),
+                message: "warning finding".to_string(),
+            },
+        ];
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 80,
+            risk_band: RiskBand::High,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "big-crate".to_string(),
+                old_version: None,
+                new_version: "1.0.0".to_string(),
+                dependency_path: vec!["root".to_string()],
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "build.rs".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: vec![DiffHunk {
+                        header: format!("@@ -0,0 +1,{line_count} @@"),
+                        lines,
+                    }],
+                    findings,
+                }],
+            }],
+        };
+
+        let mut state = AppState::new(report);
+        state.layout = standard_layout();
+        state
+    }
+
+    #[test]
+    fn tree_mouse_scroll_burst_moves_single_row_and_respects_cooldown() {
+        let mut state = cargo_state();
+        state.layout = standard_layout();
+        let t0 = Instant::now();
+
+        assert!(state.handle_mouse_at(mouse(MouseEventKind::ScrollDown, 10, 10), t0));
+        assert_eq!(state.selected_row, 2);
+
+        // Rapid same-direction burst within 15ms should be coalesced to the first tick.
+        for ms in [3, 6, 9, 12] {
+            assert!(!state.handle_mouse_at(
+                mouse(MouseEventKind::ScrollDown, 10, 10),
+                t0 + Duration::from_millis(ms),
+            ));
+        }
+        assert_eq!(state.selected_row, 2);
+
+        // After the 45ms cooldown expires, the next tick advances exactly 1 row.
+        assert!(state.handle_mouse_at(
+            mouse(MouseEventKind::ScrollDown, 10, 10),
+            t0 + Duration::from_millis(50),
+        ));
+        assert_eq!(state.selected_row, 3);
+
+        // Direction reversal bypasses cooldown immediately.
+        assert!(state.handle_mouse_at(
+            mouse(MouseEventKind::ScrollUp, 10, 10),
+            t0 + Duration::from_millis(55),
+        ));
+        assert_eq!(state.selected_row, 2);
+    }
+
+    #[test]
+    fn diff_mouse_scroll_moves_three_rows_and_clamps_to_viewport() {
+        let mut state = large_file_state(40);
+        let t0 = Instant::now();
+
+        assert!(state.handle_mouse_at(mouse(MouseEventKind::ScrollDown, 60, 10), t0));
+        assert_eq!(state.active_pane, ActivePane::Diff);
+        assert_eq!(state.diff_scroll, DIFF_SCROLL_LINES);
+
+        let max_scroll = state.max_diff_scroll();
+        for _ in 0..20 {
+            state.handle_mouse_at(mouse(MouseEventKind::ScrollDown, 60, 10), t0);
+        }
+        assert_eq!(state.diff_scroll, max_scroll);
+
+        assert!(state.handle_mouse_at(mouse(MouseEventKind::ScrollUp, 60, 10), t0));
+        assert_eq!(state.diff_scroll, max_scroll - DIFF_SCROLL_LINES);
+    }
+
+    #[test]
+    fn hover_switches_pane_on_boundary_crossing_without_fighting_tab() {
+        let mut state = cargo_state();
+        state.layout = standard_layout();
+        let t0 = Instant::now();
+
+        // Crossing into the diff pane highlights and focuses it.
+        assert!(state.handle_mouse_at(mouse(MouseEventKind::Moved, 60, 10), t0));
+        assert_eq!(state.active_pane, ActivePane::Diff);
+        assert_eq!(state.hovered_pane, Some(ActivePane::Diff));
+
+        // Moving inside the same pane does not trigger a redraw.
+        assert!(!state.handle_mouse_at(mouse(MouseEventKind::Moved, 65, 12), t0));
+
+        // Tab switches focus to Tree; jitter inside Diff must not steal focus back.
+        state.handle_key(key(KeyCode::Tab));
+        assert_eq!(state.active_pane, ActivePane::Tree);
+        assert!(!state.handle_mouse_at(mouse(MouseEventKind::Moved, 70, 14), t0));
+        assert_eq!(state.active_pane, ActivePane::Tree);
+
+        // Moving to header leaves focus untouched and resets hovered_pane.
+        assert!(!state.handle_mouse_at(mouse(MouseEventKind::Moved, 60, 1), t0));
+        assert_eq!(state.hovered_pane, None);
+        assert_eq!(state.active_pane, ActivePane::Tree);
+
+        // Crossing back into Diff focuses Diff again.
+        assert!(state.handle_mouse_at(mouse(MouseEventKind::Moved, 60, 10), t0));
+        assert_eq!(state.active_pane, ActivePane::Diff);
+    }
+
+    #[test]
+    fn scrollbar_click_jumps_to_finding_marker_and_drag_scrubs_large_file() {
+        let mut state = large_file_state(2000);
+        let file = state.active_file().unwrap();
+        let total = total_diff_rows(file);
+        let markers = finding_markers(file);
+        let sb = state.layout.diff_scrollbar;
+        let t0 = Instant::now();
+
+        let crit_marker = markers[0];
+        let crit_track_y = scrollbar_row_for_diff_row(crit_marker.row, total, sb.height);
+
+        // Clicking on the forgiving inner-adjacent column (sb.x - 1) jumps straight to the finding.
+        assert!(state.handle_mouse_at(
+            mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                sb.x - 1,
+                sb.y + crit_track_y
+            ),
+            t0,
+        ));
+        assert_eq!(state.active_pane, ActivePane::Diff);
+        assert!(state.dragging_scrollbar);
+        assert_eq!(state.selected_finding, Some(0));
+        // Viewport height is 28 and finding block is 4 rows -> upper-third margin is (28 - 4) / 3 = 8.
+        assert_eq!(state.diff_scroll, crit_marker.row.saturating_sub(8));
+
+        // Dragging to the bottom row scrubs cleanly to max scroll even outside scrollbar x.
+        assert!(state.handle_mouse_at(
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                80,
+                sb.y + sb.height - 1
+            ),
+            t0,
+        ));
+        assert_eq!(state.diff_scroll, state.max_diff_scroll());
+
+        // Dragging to the top row returns cleanly to 0.
+        assert!(
+            state.handle_mouse_at(mouse(MouseEventKind::Drag(MouseButton::Left), 80, sb.y), t0,)
+        );
+        assert_eq!(state.diff_scroll, 0);
+
+        state.handle_mouse_at(mouse(MouseEventKind::Up(MouseButton::Left), 80, sb.y), t0);
+        assert!(!state.dragging_scrollbar);
+    }
+
+    #[test]
+    fn jump_finding_centers_target_in_viewport_and_clamps_near_edges() {
+        use auditor_core::model::{AnalyzerKind, DiffHunk, DiffLine, DiffLineKind, RiskBand};
+
+        let line_count = 2000u32;
+        let lines: Vec<DiffLine> = (1..=line_count)
+            .map(|n| DiffLine {
+                old_line: None,
+                new_line: Some(n),
+                kind: DiffLineKind::Added,
+                content: format!("let value_{n} = {n};"),
+            })
+            .collect();
+
+        let findings = vec![
+            Finding {
+                rule_id: "R-RS01".to_string(),
+                severity: Severity::Warn,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(2),
+                message: "top edge".to_string(),
+            },
+            Finding {
+                rule_id: "R-RS02".to_string(),
+                severity: Severity::Critical,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(500),
+                message: "middle-a".to_string(),
+            },
+            Finding {
+                rule_id: "R-RS03".to_string(),
+                severity: Severity::Warn,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(1500),
+                message: "middle-b".to_string(),
+            },
+            Finding {
+                rule_id: "R-RS04".to_string(),
+                severity: Severity::Critical,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(1998),
+                message: "bottom edge".to_string(),
+            },
+        ];
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 80,
+            risk_band: RiskBand::High,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "big-crate".to_string(),
+                old_version: None,
+                new_version: "1.0.0".to_string(),
+                dependency_path: vec!["root".to_string()],
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "build.rs".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: vec![DiffHunk {
+                        header: format!("@@ -0,0 +1,{line_count} @@"),
+                        lines,
+                    }],
+                    findings,
+                }],
+            }],
+        };
+
+        let mut state = AppState::new(report);
+        state.layout = standard_layout();
+        let offsets = finding_scroll_offsets(state.active_file().unwrap());
+
+        // Finding 0 (line 2): clamped to top edge 0.
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.selected_finding, Some(0));
+        assert_eq!(state.diff_scroll, 0);
+
+        // Finding 1 (line 500): placed in upper third with 8-row top margin.
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.selected_finding, Some(1));
+        assert_eq!(state.diff_scroll, offsets[1].saturating_sub(8));
+
+        // Finding 2 (line 1500): placed in upper third with 8-row top margin.
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.selected_finding, Some(2));
+        assert_eq!(state.diff_scroll, offsets[2].saturating_sub(8));
+
+        // Finding 3 (line 1998): clamped to bottom edge max_diff_scroll.
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.selected_finding, Some(3));
+        assert_eq!(state.diff_scroll, state.max_diff_scroll());
+    }
+
+    #[test]
+    fn tree_click_selects_row_accounting_for_multiline_expanded_package_and_toggles_on_reclick() {
+        let mut state = cargo_state();
+        state.layout = standard_layout();
+        let y0 = state.layout.tree_inner.y;
+        let t0 = Instant::now();
+
+        // Package 0 is expanded with a dependency_path, so it spans y0 and y0+1;
+        // row 1 (build.rs) is at y0+2 and row 2 (Cargo.toml) is at y0+3.
+        assert!(state.handle_mouse_at(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, y0 + 3),
+            t0,
+        ));
+        assert_eq!(state.selected_row, 2);
+        assert_eq!(
+            state.active_file().map(|f| f.path.as_str()),
+            Some("Cargo.toml")
+        );
+
+        // First click on package 0 selects it without collapsing.
+        assert!(state.handle_mouse_at(
+            mouse(MouseEventKind::Down(MouseButton::Left), 5, y0 + 1),
+            t0,
+        ));
+        assert_eq!(state.selected_row, 0);
+        assert!(state.expanded[0]);
+
+        // Second click on already-selected package 0 collapses it.
+        assert!(state.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), 5, y0), t0,));
+        assert!(!state.expanded[0]);
+    }
+
+    #[test]
+    fn page_and_home_end_keys_navigate_large_diff_and_tree() {
+        let mut state = large_file_state(200);
+        state.active_pane = ActivePane::Diff;
+
+        state.handle_key(key(KeyCode::PageDown));
+        assert_eq!(state.diff_scroll, 14);
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(state.diff_scroll, 28);
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(state.diff_scroll, 14);
+
+        state.handle_key(key(KeyCode::PageUp));
+        assert_eq!(state.diff_scroll, 0);
+
+        state.handle_key(key(KeyCode::Char('G')));
+        assert_eq!(state.diff_scroll, state.max_diff_scroll());
+
+        state.handle_key(key(KeyCode::Char('g')));
+        assert_eq!(state.diff_scroll, 0);
+
+        let mut tree = cargo_state();
+        tree.handle_key(key(KeyCode::End));
+        assert_eq!(tree.selected_row, tree.visible_rows().len() - 1);
+        tree.handle_key(key(KeyCode::Home));
+        assert_eq!(tree.selected_row, 0);
     }
 }

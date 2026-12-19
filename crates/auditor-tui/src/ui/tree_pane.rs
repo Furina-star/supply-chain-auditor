@@ -5,13 +5,13 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
 use crate::app::{ActivePane, AppState, TreeRow};
 use crate::theme::Theme;
 
 /// Renders the left-hand flagged package or dependency tree pane.
-pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) {
     let focused = app.active_pane == ActivePane::Tree;
     let border_color = if focused { theme.accent } else { theme.border };
 
@@ -94,9 +94,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     };
 
     let list = List::new(items).highlight_style(highlight_style);
-    let mut state = ListState::default().with_selected(Some(app.selected_row));
+    app.tree_state.select(Some(app.selected_row));
 
-    frame.render_stateful_widget(list, inner, &mut state);
+    frame.render_stateful_widget(list, inner, &mut app.tree_state);
 }
 
 /// Builds a top-level package row (plus optional transitive dependency line when expanded).
@@ -267,7 +267,7 @@ mod tests {
     use crate::demo;
 
     /// Renders only the tree pane into an in-memory buffer for style assertions.
-    fn render_tree_buffer(app: &AppState, theme: &Theme) -> ratatui::buffer::Buffer {
+    fn render_tree_buffer(app: &mut AppState, theme: &Theme) -> ratatui::buffer::Buffer {
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
         terminal
@@ -279,13 +279,13 @@ mod tests {
     #[test]
     fn selected_row_uses_selection_bg_without_rail() {
         let theme = Theme::default();
-        let app = AppState::new(demo::build_report(
+        let mut app = AppState::new(demo::build_report(
             AuditMode::Cargo,
             "--demo cargo".to_string(),
             true,
         ));
 
-        let buf = render_tree_buffer(&app, &theme);
+        let buf = render_tree_buffer(&mut app, &theme);
 
         // Initial Cargo selection is row 1 (`build.rs`) at y=3 below the 2-line expanded package.
         let selected_cell = &buf[(1, 3)];
@@ -308,7 +308,7 @@ mod tests {
         ));
         app.active_pane = ActivePane::Diff;
 
-        let buf = render_tree_buffer(&app, &theme);
+        let buf = render_tree_buffer(&mut app, &theme);
         let selected_cell = &buf[(1, 3)];
         assert_eq!(selected_cell.symbol(), " ");
         assert_eq!(selected_cell.bg, theme.selection_bg);

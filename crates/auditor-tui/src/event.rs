@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use auditor_core::model::AuditReport;
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
 use tokio::sync::mpsc;
 
 /// Polling slice used by the reader thread to check the shutdown flag cleanly.
@@ -17,6 +17,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub enum AppEvent {
     /// Keyboard press delivered from the terminal.
     Key(KeyEvent),
+    /// Mouse click, drag, scroll, or movement delivered from the terminal.
+    Mouse(MouseEvent),
     /// Terminal dimensions changed, triggering a Ratatui re-layout.
     Resize,
     /// Background audit finished and produced a scored report.
@@ -56,6 +58,7 @@ impl EventHandler {
                 let mapped = match ev {
                     // Ignore key release/repeat noise on Windows terminals.
                     Event::Key(key) if key.kind == KeyEventKind::Press => Some(AppEvent::Key(key)),
+                    Event::Mouse(mouse) => Some(AppEvent::Mouse(mouse)),
                     Event::Resize(_, _) => Some(AppEvent::Resize),
                     _ => None,
                 };
@@ -81,6 +84,11 @@ impl EventHandler {
     /// Waits asynchronously for the next terminal event without burning idle CPU.
     pub async fn next(&mut self) -> Option<AppEvent> {
         self.rx.recv().await
+    }
+
+    // Drains already-queued events so bursts can be coalesced before redrawing.
+    pub fn try_recv(&mut self) -> Option<AppEvent> {
+        self.rx.try_recv().ok()
     }
 }
 
