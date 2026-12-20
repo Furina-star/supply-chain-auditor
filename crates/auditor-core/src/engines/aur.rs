@@ -8,6 +8,9 @@ use thiserror::Error;
 // Base endpoint for AUR RPC v5 package metadata queries.
 const AUR_RPC_INFO_URL: &str = "https://aur.archlinux.org/rpc/v5/info";
 
+// Base cgit URL for fetching raw files from AUR package repositories.
+const AUR_CGIT_PLAIN_URL: &str = "https://aur.archlinux.org/cgit/aur.git/plain";
+
 // Default timeout in seconds for AUR network requests.
 const AUR_HTTP_TIMEOUT_SECS: u64 = 15;
 
@@ -56,6 +59,20 @@ pub struct AurPackageInfo {
     pub last_modified: Option<u64>,
     #[serde(rename = "OutOfDate")]
     pub out_of_date: Option<u64>,
+}
+
+/// Raw .install hook script fetched alongside a PKGBUILD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurInstallScript {
+    pub filename: String,
+    pub content: String,
+}
+
+/// Raw source files fetched from an AUR package's cgit repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurFetchedFiles {
+    pub pkgbuild: String,
+    pub install_script: Option<AurInstallScript>,
 }
 
 /// Creates a reusable HTTP client configured with a timeout and User-Agent.
@@ -116,6 +133,116 @@ pub async fn fetch_aur_package_info<S: AsRef<str>>(
     }
 
     Ok(all_results)
+}
+
+/// Extracts the quoted or unquoted right-hand token of a Bash variable assignment.
+fn extract_bash_value(rhs: &str) -> &str {
+    let rhs = rhs.trim_start();
+    if let Some(rest) = rhs.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("");
+    }
+    if let Some(rest) = rhs.strip_prefix('\'') {
+        return rest.split('\'').next().unwrap_or("");
+    }
+    // Unquoted value ends at whitespace, inline comment, or command separator.
+    rhs.split(|c: char| c.is_whitespace() || c == '#' || c == ';')
+        .next()
+        .unwrap_or("")
+}
+
+/// Rejects PKGBUILD filenames that try to traverse paths or inject URL parts.
+fn is_safe_cgit_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '&') || c.is_whitespace() || c.is_control()
+        })
+}
+
+/// Extracts and safely resolves an install= script filename from raw PKGBUILD text.
+pub fn extract_install_script_name(pkgbuild: &str, pkgname: &str, pkgbase: &str) -> Option<String> {
+    for raw_line in pkgbuild.lines() {
+        let line = raw_line.trim_start();
+        if line.starts_with('#') {
+            continue;
+        }
+
+        let Some(rhs) = line.strip_prefix("install=") else {
+            continue;
+        };
+
+        let raw_value = extract_bash_value(rhs);
+        if raw_value.is_empty() {
+            continue;
+        }
+
+        let resolved = raw_value
+            .replace("${pkgname}", pkgname)
+            .replace("$pkgname", pkgname)
+            .replace("${pkgbase}", pkgbase)
+            .replace("$pkgbase", pkgbase);
+
+        // Skip unresolved shell expressions (e.g., `$custom_var.install`) to stay zero-execution.
+        if resolved.contains('$') {
+            continue;
+        }
+
+        let cleaned = resolved.strip_prefix("./").unwrap_or(&resolved);
+        if is_safe_cgit_filename(cleaned) {
+            return Some(cleaned.to_string());
+        }
+    }
+
+    None
+}
+
+/// Fetches a single raw text file from an AUR package's cgit repository.
+async fn fetch_cgit_file(
+    client: &Client,
+    package_base: &str,
+    filename: &str,
+) -> Result<String, AurError> {
+    let url = format!("{AUR_CGIT_PLAIN_URL}/{filename}");
+    let response = client
+        .get(&url)
+        .query(&[("h", package_base)])
+        .send()
+        .await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AurError::HttpStatus {
+            url: response.url().to_string(),
+            status: status.as_u16(),
+        });
+    }
+
+    Ok(response.text().await?)
+}
+
+/// Fetches a package's raw PKGBUILD and optional .install script from AUR cgit.
+pub async fn fetch_aur_package_files(
+    client: &Client,
+    info: &AurPackageInfo,
+) -> Result<AurFetchedFiles, AurError> {
+    let pkgbuild = fetch_cgit_file(client, &info.package_base, "PKGBUILD").await?;
+
+    let install_script = if let Some(filename) =
+        extract_install_script_name(&pkgbuild, &info.name, &info.package_base)
+    {
+        match fetch_cgit_file(client, &info.package_base, &filename).await {
+            Ok(content) => Some(AurInstallScript { filename, content }),
+            // Some PKGBUILDs generate their install script during build rather than committing it.
+            Err(AurError::HttpStatus { status: 404, .. }) => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+
+    Ok(AurFetchedFiles {
+        pkgbuild,
+        install_script,
+    })
 }
 
 #[cfg(test)]
@@ -207,5 +334,42 @@ mod tests {
             .await
             .expect("empty input should not hit the network");
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn extracts_quoted_unquoted_and_variable_install_scripts() {
+        let pkgbuild_var = r#"
+# Maintainer: Alice <alice@example.com>
+pkgname=my-tool-bin
+install="${pkgname}.install" # post-install hook
+"#;
+        assert_eq!(
+            extract_install_script_name(pkgbuild_var, "my-tool-bin", "my-tool"),
+            Some("my-tool-bin.install".to_string())
+        );
+
+        let pkgbuild_pkgbase = "install=./$pkgbase.install\n";
+        assert_eq!(
+            extract_install_script_name(pkgbuild_pkgbase, "my-tool-bin", "my-tool"),
+            Some("my-tool.install".to_string())
+        );
+    }
+
+    #[test]
+    fn ignores_commented_out_and_unresolved_install_declarations() {
+        let pkgbuild = r#"
+# install=fake.install
+install="$dynamic_var.install"
+"#;
+        assert_eq!(extract_install_script_name(pkgbuild, "demo", "demo"), None);
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_url_injection_in_install_name() {
+        let traversal = "install=../../etc/passwd\n";
+        assert_eq!(extract_install_script_name(traversal, "demo", "demo"), None);
+
+        let injection = "install=hook.install?h=evil\n";
+        assert_eq!(extract_install_script_name(injection, "demo", "demo"), None);
     }
 }
