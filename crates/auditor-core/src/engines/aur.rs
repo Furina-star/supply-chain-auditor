@@ -10,6 +10,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::model::{AnalyzerKind, Finding, Severity};
+
 // Base endpoint for AUR RPC v5 package metadata queries.
 const AUR_RPC_INFO_URL: &str = "https://aur.archlinux.org/rpc/v5/info";
 
@@ -397,6 +399,108 @@ pub fn save_cached_revision(
     Ok(())
 }
 
+/// Parsed # Maintainer: header and its 1-based line in a PKGBUILD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaintainerHeader<'a> {
+    line: u32,
+    value: &'a str,
+}
+
+/// Extracts the first non-empty # Maintainer: header from a PKGBUILD.
+fn extract_maintainer_header(pkgbuild: &str) -> Option<MaintainerHeader<'_>> {
+    for (idx, raw_line) in pkgbuild.lines().enumerate() {
+        let trimmed = raw_line.trim_start();
+        let Some(comment) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+
+        let Some((prefix, rest)) = comment.trim_start().split_once(':') else {
+            continue;
+        };
+        // Match the header label case-insensitively without allocating a lowercase copy.
+        if !prefix.trim().eq_ignore_ascii_case("maintainer") {
+            continue;
+        }
+
+        let value = rest.trim();
+        if !value.is_empty() {
+            let line = idx.checked_add(1).and_then(|n| u32::try_from(n).ok())?;
+            return Some(MaintainerHeader { line, value });
+        }
+    }
+
+    None
+}
+
+/// Emits R-AUR02 when the # Maintainer: header or AUR handle changed since last approval.
+pub fn detect_maintainer_change(
+    cached: Option<&CachedAurRevision>,
+    new_pkgbuild: &str,
+    current_maintainer: Option<&str>,
+) -> Option<Finding> {
+    let prev = cached?;
+
+    let old_header = extract_maintainer_header(&prev.files.pkgbuild);
+    let new_header = extract_maintainer_header(new_pkgbuild);
+
+    // Primary check: compare `# Maintainer:` headers written inside the PKGBUILD.
+    match (old_header, new_header) {
+        (Some(old), Some(new)) if old.value != new.value => {
+            return Some(Finding {
+                rule_id: "R-AUR02".to_string(),
+                severity: Severity::Warn,
+                analyzer: AnalyzerKind::Metadata,
+                line: Some(new.line),
+                message: format!(
+                    "PKGBUILD maintainer header changed: '{}' -> '{}'",
+                    old.value, new.value
+                ),
+            });
+        }
+        (Some(old), None) => {
+            return Some(Finding {
+                rule_id: "R-AUR02".to_string(),
+                severity: Severity::Warn,
+                analyzer: AnalyzerKind::Metadata,
+                line: Some(1),
+                message: format!(
+                    "PKGBUILD maintainer header '{}' was removed in this revision",
+                    old.value
+                ),
+            });
+        }
+        (None, Some(new)) => {
+            return Some(Finding {
+                rule_id: "R-AUR02".to_string(),
+                severity: Severity::Warn,
+                analyzer: AnalyzerKind::Metadata,
+                line: Some(new.line),
+                message: format!("PKGBUILD added a new maintainer header: '{}'", new.value),
+            });
+        }
+        _ => {}
+    }
+
+    // Secondary check: catch AUR account handoffs even if the PKGBUILD header stayed unchanged.
+    let prev_handle = prev.maintainer.as_deref();
+    if prev_handle != current_maintainer {
+        let line = Some(new_header.map_or(1, |header| header.line));
+        return Some(Finding {
+            rule_id: "R-AUR02".to_string(),
+            severity: Severity::Warn,
+            analyzer: AnalyzerKind::Metadata,
+            line,
+            message: format!(
+                "AUR package maintainer changed: '{}' -> '{}'",
+                prev_handle.unwrap_or("orphaned"),
+                current_maintainer.unwrap_or("orphaned")
+            ),
+        });
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +703,72 @@ install="$dynamic_var.install"
             Err(AurError::Cache(_))
         ));
         let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn detect_maintainer_change_skips_uncached_and_unchanged_revisions() {
+        let pkgbuild = "# Maintainer: Alice <alice@example.com>\npkgname=demo\n";
+        assert_eq!(
+            detect_maintainer_change(None, pkgbuild, Some("alice")),
+            None
+        );
+
+        let cached = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: pkgbuild.to_string(),
+                install_script: None,
+            },
+        };
+        assert_eq!(
+            detect_maintainer_change(Some(&cached), pkgbuild, Some("alice")),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_maintainer_change_flags_header_change_with_exact_line() {
+        let cached = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "# Maintainer: Alice <alice@example.com>\npkgname=demo\n".to_string(),
+                install_script: None,
+            },
+        };
+        let updated =
+            "# Contributor: Old\n# maintainer: Mallory <mallory@evil.test>\npkgname=demo\n";
+
+        let finding = detect_maintainer_change(Some(&cached), updated, Some("mallory"))
+            .expect("maintainer header change should emit R-AUR02");
+
+        assert_eq!(finding.rule_id, "R-AUR02");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.analyzer, AnalyzerKind::Metadata);
+        assert_eq!(finding.line, Some(2));
+        assert!(finding.message.contains("Alice <alice@example.com>"));
+        assert!(finding.message.contains("Mallory <mallory@evil.test>"));
+    }
+
+    #[test]
+    fn detect_maintainer_change_catches_rpc_handle_handoff_when_header_is_unchanged() {
+        let pkgbuild = "# Maintainer: Alice <alice@example.com>\npkgname=demo\n";
+        let cached = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: pkgbuild.to_string(),
+                install_script: None,
+            },
+        };
+
+        let finding = detect_maintainer_change(Some(&cached), pkgbuild, Some("new_owner"))
+            .expect("AUR account handoff should emit R-AUR02");
+
+        assert_eq!(finding.rule_id, "R-AUR02");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(finding.line, Some(1));
+        assert!(finding.message.contains("'alice' -> 'new_owner'"));
     }
 }
