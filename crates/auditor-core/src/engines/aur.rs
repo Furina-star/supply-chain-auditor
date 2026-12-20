@@ -1,8 +1,13 @@
 //! AUR RPC v5 client, PKGBUILD fetcher, and local revision audit engine.
+
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use directories::ProjectDirs;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 // Base endpoint for AUR RPC v5 package metadata queries.
@@ -17,6 +22,12 @@ const AUR_HTTP_TIMEOUT_SECS: u64 = 15;
 // User-Agent header sent to AUR endpoints.
 const AUR_USER_AGENT: &str = concat!("supply-chain-auditor/", env!("CARGO_PKG_VERSION"));
 
+// Subdirectory under the user's XDG data dir for approved AUR snapshots.
+const AUR_CACHE_SUBDIR: &str = "aur-cache";
+
+// Metadata filename stored alongside cached PKGBUILD snapshots.
+const CACHE_META_FILE: &str = "metadata.toml";
+
 /// Errors returned while talking to the AUR API or handling responses.
 #[derive(Debug, Error)]
 pub enum AurError {
@@ -28,6 +39,12 @@ pub enum AurError {
 
     #[error("AUR RPC error: {0}")]
     Rpc(String),
+
+    #[error("AUR cache I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("AUR cache error: {0}")]
+    Cache(String),
 }
 
 /// Top-level JSON envelope returned by the AUR RPC v5 API.
@@ -82,6 +99,22 @@ pub fn build_aur_client() -> Result<Client, AurError> {
         .timeout(Duration::from_secs(AUR_HTTP_TIMEOUT_SECS))
         .build()?;
     Ok(client)
+}
+
+/// Serializable metadata stored in metadata.toml for each cached AUR package.
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedAurMeta {
+    version: String,
+    maintainer: Option<String>,
+    install_filename: Option<String>,
+}
+
+/// Snapshot of a previously approved AUR revision loaded from local cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedAurRevision {
+    pub version: String,
+    pub maintainer: Option<String>,
+    pub files: AurFetchedFiles,
 }
 
 /// Converts package names into AUR RPC arg[] query pairs, skipping blanks.
@@ -245,6 +278,125 @@ pub async fn fetch_aur_package_files(
     })
 }
 
+/// Resolves the default XDG data path for cached AUR revisions.
+pub fn default_aur_cache_dir() -> Option<PathBuf> {
+    let dirs = ProjectDirs::from("", "", "supply-chain-auditor")?;
+    Some(dirs.data_dir().join(AUR_CACHE_SUBDIR))
+}
+
+/// Ensures a cache folder or filename is a single safe path segment.
+fn is_safe_cache_segment(name: &str) -> bool {
+    name != "." && is_safe_cgit_filename(name)
+}
+
+/// Resolves and validates the cache subdirectory for a single AUR package_base.
+fn package_cache_dir(cache_root: &Path, package_base: &str) -> Result<PathBuf, AurError> {
+    if !is_safe_cache_segment(package_base) {
+        return Err(AurError::Cache(format!(
+            "Unsafe AUR package_base for cache path: {package_base}"
+        )));
+    }
+    Ok(cache_root.join(package_base))
+}
+
+/// Loads the last-approved revision for package_base from disk, or None if uncached.
+pub fn load_cached_revision(
+    cache_root: &Path,
+    package_base: &str,
+) -> Result<Option<CachedAurRevision>, AurError> {
+    let pkg_dir = package_cache_dir(cache_root, package_base)?;
+
+    let meta_raw = match fs::read_to_string(pkg_dir.join(CACHE_META_FILE)) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AurError::Io(err)),
+    };
+
+    let pkgbuild = match fs::read_to_string(pkg_dir.join("PKGBUILD")) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(AurError::Io(err)),
+    };
+
+    let meta: CachedAurMeta =
+        toml::from_str(&meta_raw).map_err(|err| AurError::Cache(err.to_string()))?;
+
+    let install_script = if let Some(filename) = meta.install_filename {
+        if !is_safe_cache_segment(&filename) {
+            return Err(AurError::Cache(format!(
+                "Unsafe cached install filename: {filename}"
+            )));
+        }
+        match fs::read_to_string(pkg_dir.join(&filename)) {
+            Ok(content) => Some(AurInstallScript { filename, content }),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(AurError::Io(err)),
+        }
+    } else {
+        None
+    };
+
+    Ok(Some(CachedAurRevision {
+        version: meta.version,
+        maintainer: meta.maintainer,
+        files: AurFetchedFiles {
+            pkgbuild,
+            install_script,
+        },
+    }))
+}
+
+/// Saves an approved AUR package revision into the local cache directory.
+pub fn save_cached_revision(
+    cache_root: &Path,
+    package_base: &str,
+    revision: &CachedAurRevision,
+) -> Result<(), AurError> {
+    let pkg_dir = package_cache_dir(cache_root, package_base)?;
+    fs::create_dir_all(&pkg_dir)?;
+
+    // remove a stale .install file if the package renamed or dropped its install hook.
+    if let Ok(old_meta_raw) = fs::read_to_string(pkg_dir.join(CACHE_META_FILE))
+        && let Ok(old_meta) = toml::from_str::<CachedAurMeta>(&old_meta_raw)
+        && let Some(old_filename) = old_meta.install_filename
+    {
+        let new_filename = revision
+            .files
+            .install_script
+            .as_ref()
+            .map(|script| script.filename.as_str());
+        if new_filename != Some(old_filename.as_str()) && is_safe_cache_segment(&old_filename) {
+            let _ = fs::remove_file(pkg_dir.join(old_filename));
+        }
+    }
+
+    let install_filename = if let Some(script) = &revision.files.install_script {
+        if !is_safe_cache_segment(&script.filename) {
+            return Err(AurError::Cache(format!(
+                "Unsafe install filename for cache: {}",
+                script.filename
+            )));
+        }
+        fs::write(pkg_dir.join(&script.filename), &script.content)?;
+        Some(script.filename.clone())
+    } else {
+        None
+    };
+
+    fs::write(pkg_dir.join("PKGBUILD"), &revision.files.pkgbuild)?;
+
+    let meta = CachedAurMeta {
+        version: revision.version.clone(),
+        maintainer: revision.maintainer.clone(),
+        install_filename,
+    };
+    let meta_toml =
+        toml::to_string_pretty(&meta).map_err(|err| AurError::Cache(err.to_string()))?;
+    fs::write(pkg_dir.join(CACHE_META_FILE), meta_toml)?;
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +523,81 @@ install="$dynamic_var.install"
 
         let injection = "install=hook.install?h=evil\n";
         assert_eq!(extract_install_script_name(injection, "demo", "demo"), None);
+    }
+
+    // Creates a unique temp directory for a cache test.
+    fn temp_cache_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-test-{}-{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test cache dir");
+        dir
+    }
+
+    #[test]
+    fn load_cached_revision_returns_none_when_uncached() {
+        let cache_root = temp_cache_dir("uncached");
+        let loaded = load_cached_revision(&cache_root, "yay").expect("load succeeds");
+        assert_eq!(loaded, None);
+        let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn save_and_load_cached_revision_round_trips_and_cleans_stale_install() {
+        let cache_root = temp_cache_dir("roundtrip");
+
+        let rev1 = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "pkgname=demo\npkgver=1.0.0\n".to_string(),
+                install_script: Some(AurInstallScript {
+                    filename: "demo.install".to_string(),
+                    content: "post_install() { echo hi; }\n".to_string(),
+                }),
+            },
+        };
+
+        save_cached_revision(&cache_root, "demo", &rev1).expect("save rev1");
+        let loaded1 = load_cached_revision(&cache_root, "demo")
+            .expect("load rev1")
+            .expect("rev1 should exist");
+        assert_eq!(loaded1, rev1);
+
+        // Save an update that drops the .install hook and confirm the old file is cleaned up.
+        let rev2 = CachedAurRevision {
+            version: "1.1.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "pkgname=demo\npkgver=1.1.0\n".to_string(),
+                install_script: None,
+            },
+        };
+
+        save_cached_revision(&cache_root, "demo", &rev2).expect("save rev2");
+        assert!(!cache_root.join("demo").join("demo.install").exists());
+
+        let loaded2 = load_cached_revision(&cache_root, "demo")
+            .expect("load rev2")
+            .expect("rev2 should exist");
+        assert_eq!(loaded2, rev2);
+
+        let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn cache_rejects_unsafe_package_base_segments() {
+        let cache_root = temp_cache_dir("unsafe");
+        assert!(matches!(
+            load_cached_revision(&cache_root, "../escape"),
+            Err(AurError::Cache(_))
+        ));
+        assert!(matches!(
+            load_cached_revision(&cache_root, "."),
+            Err(AurError::Cache(_))
+        ));
+        let _ = fs::remove_dir_all(&cache_root);
     }
 }
