@@ -1,5 +1,6 @@
 //! Static Bash AST analyzer for AUR PKGBUILD and .install scripts.
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
@@ -314,6 +315,175 @@ fn check_raw_ip_url(node: Node<'_>, source: &str, findings: &mut Vec<Finding>) {
     }
 }
 
+// Supported Arch makepkg checksum array base names.
+const CHECKSUM_ARRAY_PREFIXES: &[&str] = &[
+    "cksums",
+    "md5sums",
+    "sha1sums",
+    "sha224sums",
+    "sha256sums",
+    "sha384sums",
+    "sha512sums",
+    "b2sums",
+];
+
+/// Single element from a Bash array literal with its 1-based line.
+#[derive(Debug, Clone, Copy)]
+struct ArrayItem<'a> {
+    raw: &'a str,
+    line: Option<u32>,
+}
+
+/// Strips one pair of matching outer quotes without allocating.
+fn strip_outer_quotes(raw: &str) -> &str {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
+}
+
+/// Arch suffix ("" or "x86_64") if var_name is a source array.
+fn source_arch_suffix(var_name: &str) -> Option<&str> {
+    if var_name == "source" {
+        return Some("");
+    }
+    if let Some(arch) = var_name.strip_prefix("source_")
+        && !arch.is_empty()
+    {
+        return Some(arch);
+    }
+    None
+}
+
+/// Arch suffix ("" or "x86_64") if var_name is a *sums array.
+fn checksum_arch_suffix(var_name: &str) -> Option<&str> {
+    for prefix in CHECKSUM_ARRAY_PREFIXES {
+        if var_name == *prefix {
+            return Some("");
+        }
+        if let Some(rest) = var_name.strip_prefix(prefix)
+            && let Some(arch) = rest.strip_prefix('_')
+            && !arch.is_empty()
+        {
+            return Some(arch);
+        }
+    }
+    None
+}
+
+/// True when a source=() entry is a non-VCS remote download (http, https, ftp).
+fn is_non_vcs_remote_source(raw: &str) -> bool {
+    let trimmed = strip_outer_quotes(raw);
+    // Strip optional `custom-name::URL` rename prefix used by makepkg.
+    let target = trimmed
+        .split_once("::")
+        .map_or(trimmed, |(_, rhs)| strip_outer_quotes(rhs));
+
+    let Some((scheme, rest)) = target.split_once("://") else {
+        return false;
+    };
+
+    // Reject VCS schemes (`git+https`, `git`, `svn+https`, etc.) and local `file://` URLs.
+    if !(scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("ftp"))
+    {
+        return false;
+    }
+
+    // Detached GPG signatures legitimately use `SKIP` when verified via `validpgpkeys`.
+    let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+    let filename = path_part.rsplit('/').next().unwrap_or("");
+    if let Some((_, ext)) = filename.rsplit_once('.')
+        && (ext.eq_ignore_ascii_case("sig")
+            || ext.eq_ignore_ascii_case("asc")
+            || ext.eq_ignore_ascii_case("sign"))
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Extracts non-comment elements from a Bash array node in source order.
+fn extract_array_items<'a>(array_node: Node<'_>, source: &'a str) -> Vec<ArrayItem<'a>> {
+    let mut cursor = array_node.walk();
+    array_node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .map(|child| ArrayItem {
+            raw: node_text(child, source),
+            line: node_start_line(child),
+        })
+        .collect()
+}
+
+/// Checks PKGBUILD source=() and *sums=() arrays for R-AUR03 (SKIP on remote downloads).
+fn check_skip_checksums(root: Node<'_>, source: &str, findings: &mut Vec<Finding>) {
+    let mut sources: BTreeMap<&str, Vec<ArrayItem<'_>>> = BTreeMap::new();
+    let mut checksums: BTreeMap<(&str, &str), Vec<ArrayItem<'_>>> = BTreeMap::new();
+
+    walk_tree(root, |node| {
+        if node.kind() != "variable_assignment" {
+            return;
+        }
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return;
+        };
+        let Some(value_node) = node.child_by_field_name("value") else {
+            return;
+        };
+        if value_node.kind() != "array" {
+            return;
+        }
+
+        let var_name = node_text(name_node, source);
+        let is_append = source
+            .get(name_node.end_byte()..value_node.start_byte())
+            .is_some_and(|op| op.contains("+="));
+        let items = extract_array_items(value_node, source);
+
+        if let Some(arch) = source_arch_suffix(var_name) {
+            if is_append {
+                sources.entry(arch).or_default().extend(items);
+            } else {
+                sources.insert(arch, items);
+            }
+        } else if let Some(arch) = checksum_arch_suffix(var_name) {
+            if is_append {
+                checksums.entry((arch, var_name)).or_default().extend(items);
+            } else {
+                checksums.insert((arch, var_name), items);
+            }
+        }
+    });
+
+    for ((arch, var_name), sum_items) in &checksums {
+        let Some(src_items) = sources.get(arch) else {
+            continue;
+        };
+
+        for (src, sum) in src_items.iter().zip(sum_items.iter()) {
+            if strip_outer_quotes(sum.raw) == "SKIP" && is_non_vcs_remote_source(src.raw) {
+                findings.push(Finding {
+                    rule_id: "R-AUR03".to_string(),
+                    severity: Severity::Warn,
+                    analyzer: AnalyzerKind::TreeSitterBash,
+                    line: sum.line,
+                    message: format!(
+                        "Checksum skipped (`SKIP`) in `{var_name}` for non-VCS remote source `{}`",
+                        strip_outer_quotes(src.raw)
+                    ),
+                });
+            }
+        }
+    }
+}
+
 /// Fallback warning when tree-sitter fails to produce a syntax tree.
 fn parse_failure_finding() -> Finding {
     Finding {
@@ -347,6 +517,8 @@ pub fn scan_pkgbuild(source: &str) -> Vec<Finding> {
 
     let mut findings = Vec::new();
     scan_common_shell_rules(tree.root_node(), source, &mut findings);
+    check_skip_checksums(tree.root_node(), source, &mut findings);
+    findings.sort_by_key(|finding| finding.line.unwrap_or(0));
     findings
 }
 
@@ -515,5 +687,68 @@ build() {
 }
 "#;
         assert!(scan_pkgbuild(pkgbuild).is_empty());
+    }
+
+    #[test]
+    fn r_aur03_flags_skip_checksums_on_non_vcs_remote_and_arch_sources() {
+        let pkgbuild = r#"
+pkgname=demo-bin
+source=(
+    "demo.tar.gz::https://example.com/releases/v1.0.tar.gz"
+    "local.patch"
+)
+sha256sums=(
+    'SKIP'
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+)
+source_x86_64=("https://example.com/releases/demo-x86_64.bin")
+b2sums_x86_64=('SKIP')
+"#;
+        let findings = scan_pkgbuild(pkgbuild);
+        assert_eq!(findings.len(), 2);
+
+        assert_eq!(findings[0].rule_id, "R-AUR03");
+        assert_eq!(findings[0].severity, Severity::Warn);
+        assert_eq!(findings[0].line, Some(8));
+        assert!(findings[0].message.contains("sha256sums"));
+
+        assert_eq!(findings[1].rule_id, "R-AUR03");
+        assert_eq!(findings[1].severity, Severity::Warn);
+        assert_eq!(findings[1].line, Some(12));
+        assert!(findings[1].message.contains("b2sums_x86_64"));
+    }
+
+    #[test]
+    fn r_aur03_allows_skip_for_vcs_local_files_and_gpg_signatures() {
+        let pkgbuild = r#"
+pkgname=demo-git
+source=(
+    "git+https://github.com/org/demo.git"
+    "local-config.toml"
+    "https://example.com/release.tar.gz"
+    "https://example.com/release.tar.gz.sig"
+)
+sha256sums=(
+    'SKIP' # VCS checkout
+    'SKIP' # local file
+    '1111111111111111111111111111111111111111111111111111111111111111'
+    'SKIP' # detached GPG signature
+)
+"#;
+        assert!(scan_pkgbuild(pkgbuild).is_empty());
+    }
+
+    #[test]
+    fn r_aur03_tracks_appended_source_and_checksum_arrays() {
+        let pkgbuild = r#"
+source=("git+https://github.com/org/demo.git")
+sha256sums=('SKIP')
+source+=("https://example.com/extra.tar.gz")
+sha256sums+=('SKIP')
+"#;
+        let findings = scan_pkgbuild(pkgbuild);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "R-AUR03");
+        assert_eq!(findings[0].line, Some(5));
     }
 }
