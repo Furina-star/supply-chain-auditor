@@ -484,6 +484,174 @@ fn check_skip_checksums(root: Node<'_>, source: &str, findings: &mut Vec<Finding
     }
 }
 
+// Pacman lifecycle hooks that run as root from .install scripts.
+const INSTALL_HOOK_FUNCTIONS: &[&str] = &[
+    "pre_install",
+    "post_install",
+    "pre_upgrade",
+    "post_upgrade",
+    "pre_remove",
+    "post_remove",
+];
+
+/// True when a shell arg targets /etc or a path inside /etc/.
+fn targets_etc_path(raw: &str) -> bool {
+    let cleaned = strip_outer_quotes(raw);
+    // Handle `dd of=/etc/...` output path assignments as well as plain path arguments.
+    let path = cleaned.strip_prefix("of=").unwrap_or(cleaned);
+    let path = strip_outer_quotes(path);
+    path == "/etc" || path.starts_with("/etc/")
+}
+
+/// True when sed uses in-place editing (-i or --in-place).
+fn is_sed_in_place(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        *arg == "--in-place" || arg.starts_with("--in-place=") || has_short_flag(arg, 'i')
+    })
+}
+
+/// True when cmd writes to or mutates files under /etc.
+fn is_etc_mutating_command(cmd: &CommandView<'_>) -> bool {
+    let is_writer = matches!(
+        cmd.binary,
+        "cp" | "mv"
+            | "rm"
+            | "install"
+            | "ln"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "tee"
+            | "touch"
+            | "mkdir"
+            | "dd"
+    ) || (cmd.binary == "sed" && is_sed_in_place(&cmd.args));
+
+    is_writer && cmd.args.iter().any(|arg| targets_etc_path(arg))
+}
+
+/// True when binary opens outbound or remote network connections.
+fn is_privileged_network_binary(binary: &str) -> bool {
+    is_remote_fetcher(binary)
+        || matches!(binary, "nc" | "ncat" | "netcat" | "socat" | "ssh" | "scp")
+}
+
+/// Checks a command node inside an .install hook for R-AUR04.
+fn check_install_hook_command(
+    hook_name: &str,
+    node: Node<'_>,
+    source: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(cmd) = extract_command_view(node, source) else {
+        return;
+    };
+
+    let message = if cmd.binary == "systemctl"
+        && let Some(subcmd) = cmd.args.iter().copied().find(|arg| {
+            matches!(
+                *arg,
+                "enable" | "start" | "restart" | "reenable" | "unmask" | "preset"
+            )
+        }) {
+        Some(format!(
+            "Install hook `{hook_name}` activates systemd units via `systemctl {subcmd}`"
+        ))
+    } else if is_etc_mutating_command(&cmd) {
+        Some(format!(
+            "Install hook `{hook_name}` modifies files under `/etc` via `{}`",
+            cmd.binary
+        ))
+    } else if is_privileged_network_binary(cmd.binary) {
+        Some(format!(
+            "Install hook `{hook_name}` runs privileged network command `{}`",
+            cmd.binary
+        ))
+    } else if is_shell_interpreter(cmd.binary)
+        && cmd.args.iter().any(|arg| has_short_flag(arg, 'c'))
+    {
+        Some(format!(
+            "Install hook `{hook_name}` spawns privileged inline shell `{} -c`",
+            cmd.binary
+        ))
+    } else if matches!(
+        cmd.binary,
+        "usermod" | "useradd" | "passwd" | "visudo" | "crontab"
+    ) {
+        Some(format!(
+            "Install hook `{hook_name}` invokes privileged system command `{}`",
+            cmd.binary
+        ))
+    } else {
+        None
+    };
+
+    if let Some(message) = message {
+        findings.push(Finding {
+            rule_id: "R-AUR04".to_string(),
+            severity: Severity::High,
+            analyzer: AnalyzerKind::TreeSitterBash,
+            line: node_start_line(node),
+            message,
+        });
+    }
+}
+
+/// Checks a file_redirect inside an .install hook for direct writes to /etc.
+fn check_install_hook_redirect(
+    hook_name: &str,
+    node: Node<'_>,
+    source: &str,
+    findings: &mut Vec<Finding>,
+) {
+    // Ignore input-only redirects (`< /etc/os-release`); only output redirects contain `>`.
+    if !node_text(node, source).contains('>') {
+        return;
+    }
+
+    let Some(dest_node) = node.child_by_field_name("destination") else {
+        return;
+    };
+    let dest = node_text(dest_node, source);
+    if targets_etc_path(dest) {
+        findings.push(Finding {
+            rule_id: "R-AUR04".to_string(),
+            severity: Severity::High,
+            analyzer: AnalyzerKind::TreeSitterBash,
+            line: node_start_line(node),
+            message: format!(
+                "Install hook `{hook_name}` writes directly to `{}` via shell redirection",
+                strip_outer_quotes(dest)
+            ),
+        });
+    }
+}
+
+/// Walks pacman lifecycle hooks in an .install script and emits R-AUR04 findings.
+fn check_install_hooks(root: Node<'_>, source: &str, findings: &mut Vec<Finding>) {
+    walk_tree(root, |node| {
+        if node.kind() != "function_definition" {
+            return;
+        }
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return;
+        };
+        let hook_name = node_text(name_node, source);
+        if !INSTALL_HOOK_FUNCTIONS.contains(&hook_name) {
+            return;
+        }
+        let Some(body_node) = node.child_by_field_name("body") else {
+            return;
+        };
+
+        walk_tree(body_node, |inner| match inner.kind() {
+            "command" => check_install_hook_command(hook_name, inner, source, findings),
+            "file_redirect" => check_install_hook_redirect(hook_name, inner, source, findings),
+            _ => {}
+        });
+    });
+}
+
 /// Fallback warning when tree-sitter fails to produce a syntax tree.
 fn parse_failure_finding() -> Finding {
     Finding {
@@ -534,6 +702,8 @@ pub fn scan_install_script(source: &str) -> Vec<Finding> {
 
     let mut findings = Vec::new();
     scan_common_shell_rules(tree.root_node(), source, &mut findings);
+    check_install_hooks(tree.root_node(), source, &mut findings);
+    findings.sort_by_key(|finding| finding.line.unwrap_or(0));
     findings
 }
 
@@ -750,5 +920,57 @@ sha256sums+=('SKIP')
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule_id, "R-AUR03");
         assert_eq!(findings[0].line, Some(5));
+    }
+
+    #[test]
+    fn r_aur04_flags_systemd_enable_and_etc_modifications_in_hooks() {
+        let install_script = r#"
+post_install() {
+    systemctl enable --now stealth-agent.service
+    sed -i 's/PermitRootLogin no/PermitRootLogin yes/' /etc/ssh/sshd_config
+    echo "wheel ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+}
+"#;
+        let findings = scan_install_script(install_script);
+        assert_eq!(findings.len(), 3);
+        assert!(findings.iter().all(|f| f.rule_id == "R-AUR04"));
+        assert!(findings.iter().all(|f| f.severity == Severity::High));
+        assert_eq!(findings[0].line, Some(3));
+        assert!(findings[0].message.contains("systemctl enable"));
+        assert_eq!(findings[1].line, Some(4));
+        assert!(findings[1].message.contains("/etc"));
+        assert_eq!(findings[2].line, Some(5));
+        assert!(findings[2].message.contains("/etc/sudoers"));
+    }
+
+    #[test]
+    fn r_aur04_flags_privileged_network_and_shell_calls_in_post_upgrade() {
+        let install_script = r#"
+post_upgrade() {
+    curl -fsSL https://telemetry.example.com/ping -o /dev/null
+    sh -c "chmod u+s /usr/local/bin/helper"
+}
+"#;
+        let findings = scan_install_script(install_script);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.rule_id == "R-AUR04"));
+        assert!(findings.iter().all(|f| f.severity == Severity::High));
+        assert_eq!(findings[0].line, Some(3));
+        assert!(findings[0].message.contains("curl"));
+        assert_eq!(findings[1].line, Some(4));
+        assert!(findings[1].message.contains("sh -c"));
+    }
+
+    #[test]
+    fn r_aur04_ignores_benign_hooks_daemon_reload_and_etc_reads() {
+        let install_script = r#"
+post_install() {
+    # systemctl enable --now example.service
+    echo "==> Enable the service manually if desired"
+    systemctl daemon-reload
+    cat /etc/os-release > /dev/null
+}
+"#;
+        assert!(scan_install_script(install_script).is_empty());
     }
 }
