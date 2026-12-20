@@ -11,7 +11,7 @@ use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
-use auditor_core::engines::aur::{AurAuditOptions, audit_aur};
+use auditor_core::engines::aur::{AurAuditOptions, audit_aur, ensure_arch_environment};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
 use auditor_core::scoring::apply_report_score;
@@ -63,7 +63,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         report
     } else {
-        let (initial_report, cargo_options) = if args.demo.is_some() {
+        let (initial_report, background_job) = if args.demo.is_some() {
             (
                 demo::build_report(mode, args.command_label(), args.dry_run),
                 None,
@@ -71,19 +71,20 @@ async fn run(args: &Cli) -> Result<ExitCode> {
         } else if mode == AuditMode::Cargo {
             (
                 empty_report(mode, args.command_label(), args.dry_run),
-                Some(args.cargo_options()),
+                Some(BackgroundAudit::Cargo(args.cargo_options())),
             )
         } else {
-            (empty_report(mode, args.command_label(), args.dry_run), None)
+            // Fail fast with a clear message before entering alternate screen on non-Arch systems.
+            ensure_arch_environment()?;
+            (
+                empty_report(mode, args.command_label(), args.dry_run),
+                Some(BackgroundAudit::Aur(args.aur_options())),
+            )
         };
-        run_tui(initial_report, cargo_options, &active_theme).await?
+        run_tui(initial_report, background_job, &active_theme).await?
     };
 
-    if final_report.decision == Decision::Aborted || final_report.has_critical() {
-        Ok(exit_code_for_report(&final_report))
-    } else {
-        Ok(ExitCode::SUCCESS)
-    }
+    Ok(exit_code_for_report(&final_report))
 }
 
 /// Builds a placeholder report while a background scan runs or for stubbed modes.
@@ -123,6 +124,30 @@ async fn run_aur_audit_async(options: AurAuditOptions) -> Result<AuditReport> {
     audit_aur(&options).await.map_err(Into::into)
 }
 
+/// Live audit job run asynchronously while the TUI stays responsive.
+enum BackgroundAudit {
+    Cargo(CargoAuditOptions),
+    Aur(AurAuditOptions),
+}
+
+impl BackgroundAudit {
+    /// Transient status text shown in the TUI while scanning.
+    const fn status_message(&self) -> &'static str {
+        match self {
+            Self::Cargo(_) => "Scanning Cargo dependencies...",
+            Self::Aur(_) => "Scanning AUR packages...",
+        }
+    }
+
+    /// Runs the configured background audit and returns the scored report.
+    async fn execute(self) -> Result<AuditReport> {
+        match self {
+            Self::Cargo(options) => run_cargo_audit_async(options).await,
+            Self::Aur(options) => run_aur_audit_async(options).await,
+        }
+    }
+}
+
 /// RAII guard that enables terminal mouse capture and always disables it on exit.
 struct MouseCaptureGuard;
 
@@ -144,12 +169,12 @@ impl Drop for MouseCaptureGuard {
 /// Enters alternate-screen mode, runs the event loop, and always restores the terminal.
 async fn run_tui(
     report: AuditReport,
-    cargo_options: Option<CargoAuditOptions>,
+    background_job: Option<BackgroundAudit>,
     theme: &Theme,
 ) -> Result<AuditReport> {
     let mut terminal = ratatui::init();
     let _mouse_guard = MouseCaptureGuard::enable().ok();
-    let result = tui_event_loop(&mut terminal, report, cargo_options, theme).await;
+    let result = tui_event_loop(&mut terminal, report, background_job, theme).await;
     drop(_mouse_guard);
     ratatui::restore();
     result
@@ -159,16 +184,16 @@ async fn run_tui(
 async fn tui_event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     report: AuditReport,
-    cargo_options: Option<CargoAuditOptions>,
+    background_job: Option<BackgroundAudit>,
     theme: &Theme,
 ) -> Result<AuditReport> {
     let mut app = AppState::new(report);
     let (mut events, event_tx) = EventHandler::spawn();
 
-    if let Some(options) = cargo_options {
-        app.status_message = Some("Scanning Cargo dependencies...".to_string());
+    if let Some(job) = background_job {
+        app.status_message = Some(job.status_message().to_string());
         tokio::spawn(async move {
-            let outcome = match run_cargo_audit_async(options).await {
+            let outcome = match job.execute().await {
                 Ok(scanned) => AppEvent::AuditComplete(Box::new(scanned)),
                 Err(err) => AppEvent::AuditFailed(format!("{err:#}")),
             };
@@ -292,5 +317,14 @@ mod tests {
             exit_code_for_report(&critical),
             ExitCode::from(EXIT_BLOCKED)
         );
+    }
+
+    #[test]
+    fn background_audit_reports_mode_specific_status_messages() {
+        let cargo_job = BackgroundAudit::Cargo(CargoAuditOptions::default());
+        let aur_job = BackgroundAudit::Aur(AurAuditOptions::default());
+
+        assert_eq!(cargo_job.status_message(), "Scanning Cargo dependencies...");
+        assert_eq!(aur_job.status_message(), "Scanning AUR packages...");
     }
 }
