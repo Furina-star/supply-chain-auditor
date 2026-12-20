@@ -10,7 +10,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::model::{AnalyzerKind, Finding, Severity};
+use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
+use crate::model::{AnalyzerKind, FileAudit, Finding, Severity};
 
 // Base endpoint for AUR RPC v5 package metadata queries.
 const AUR_RPC_INFO_URL: &str = "https://aur.archlinux.org/rpc/v5/info";
@@ -501,6 +502,65 @@ pub fn detect_maintainer_change(
     None
 }
 
+/// Builds a FileAudit by diffing optional cached text against new text and keeping findings visible.
+fn build_aur_file_audit(
+    path: String,
+    old_source: Option<&str>,
+    new_source: &str,
+    findings: Vec<Finding>,
+) -> FileAudit {
+    let is_new = old_source.is_none();
+    let mut hunks = unified_diff(old_source, new_source, DEFAULT_CONTEXT_LINES);
+    ensure_finding_hunks(&mut hunks, new_source, &findings, DEFAULT_CONTEXT_LINES);
+
+    FileAudit {
+        path,
+        is_new,
+        analyzer: AnalyzerKind::TreeSitterBash,
+        hunks,
+        findings,
+    }
+}
+
+/// Generates FileAudit entries for a package's PKGBUILD and optional .install script.
+pub fn build_aur_file_audits(
+    cached: Option<&CachedAurRevision>,
+    fetched: &AurFetchedFiles,
+    pkgbuild_findings: Vec<Finding>,
+    install_findings: Vec<Finding>,
+) -> Vec<FileAudit> {
+    let mut files = Vec::with_capacity(if fetched.install_script.is_some() {
+        2
+    } else {
+        1
+    });
+
+    let old_pkgbuild = cached.map(|rev| rev.files.pkgbuild.as_str());
+    files.push(build_aur_file_audit(
+        "PKGBUILD".to_string(),
+        old_pkgbuild,
+        &fetched.pkgbuild,
+        pkgbuild_findings,
+    ));
+
+    if let Some(new_install) = &fetched.install_script {
+        // Only diff against a cached install script when the script filename matches.
+        let old_install = cached
+            .and_then(|rev| rev.files.install_script.as_ref())
+            .filter(|old| old.filename == new_install.filename)
+            .map(|old| old.content.as_str());
+
+        files.push(build_aur_file_audit(
+            new_install.filename.clone(),
+            old_install,
+            &new_install.content,
+            install_findings,
+        ));
+    }
+
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,5 +830,98 @@ install="$dynamic_var.install"
         assert_eq!(finding.severity, Severity::Warn);
         assert_eq!(finding.line, Some(1));
         assert!(finding.message.contains("'alice' -> 'new_owner'"));
+    }
+
+    #[test]
+    fn build_aur_file_audits_marks_uncached_package_files_as_new() {
+        let fetched = AurFetchedFiles {
+            pkgbuild: "pkgname=demo\npkgver=1.0.0\n".to_string(),
+            install_script: Some(AurInstallScript {
+                filename: "demo.install".to_string(),
+                content: "post_install() {\n  echo ready\n}\n".to_string(),
+            }),
+        };
+
+        let files = build_aur_file_audits(None, &fetched, Vec::new(), Vec::new());
+        assert_eq!(files.len(), 2);
+
+        assert_eq!(files[0].path, "PKGBUILD");
+        assert!(files[0].is_new);
+        assert_eq!(files[0].analyzer, AnalyzerKind::TreeSitterBash);
+        assert_eq!(files[0].hunks.len(), 1);
+        assert_eq!(files[0].hunks[0].header, "@@ -0,0 +1,2 @@");
+
+        assert_eq!(files[1].path, "demo.install");
+        assert!(files[1].is_new);
+        assert_eq!(files[1].hunks.len(), 1);
+        assert_eq!(files[1].hunks[0].header, "@@ -0,0 +1,3 @@");
+    }
+
+    #[test]
+    fn build_aur_file_audits_diffs_updated_files_against_cached_revision() {
+        let cached = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "pkgname=demo\npkgver=1.0.0\npkgrel=1\n".to_string(),
+                install_script: Some(AurInstallScript {
+                    filename: "demo.install".to_string(),
+                    content: "post_install() { echo old; }\n".to_string(),
+                }),
+            },
+        };
+        let fetched = AurFetchedFiles {
+            pkgbuild: "pkgname=demo\npkgver=1.1.0\npkgrel=1\n".to_string(),
+            install_script: Some(AurInstallScript {
+                filename: "demo.install".to_string(),
+                content: "post_install() { echo new; }\n".to_string(),
+            }),
+        };
+
+        let files = build_aur_file_audits(Some(&cached), &fetched, Vec::new(), Vec::new());
+        assert_eq!(files.len(), 2);
+        assert!(!files[0].is_new);
+        assert!(!files[1].is_new);
+
+        assert_eq!(files[0].hunks.len(), 1);
+        assert!(
+            files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.content == "pkgver=1.0.0")
+        );
+        assert!(
+            files[0].hunks[0]
+                .lines
+                .iter()
+                .any(|line| line.content == "pkgver=1.1.0")
+        );
+        assert_eq!(files[1].hunks.len(), 1);
+    }
+
+    #[test]
+    fn build_aur_file_audits_adds_context_hunk_for_finding_on_unchanged_pkgbuild() {
+        let pkgbuild = "# Maintainer: Alice <alice@example.com>\npkgname=demo\npkgver=1.0.0\n";
+        let cached = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: pkgbuild.to_string(),
+                install_script: None,
+            },
+        };
+        let fetched = AurFetchedFiles {
+            pkgbuild: pkgbuild.to_string(),
+            install_script: None,
+        };
+
+        let finding = detect_maintainer_change(Some(&cached), pkgbuild, Some("mallory"))
+            .expect("maintainer handoff finding");
+
+        let files = build_aur_file_audits(Some(&cached), &fetched, vec![finding], Vec::new());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].findings.len(), 1);
+        assert_eq!(files[0].hunks.len(), 1);
+        assert_eq!(files[0].hunks[0].lines[0].new_line, Some(1));
     }
 }
