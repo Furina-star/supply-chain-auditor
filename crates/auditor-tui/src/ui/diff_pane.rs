@@ -12,7 +12,7 @@ use crate::app::{
     ActivePane, AppState, finding_markers, scrollbar_row_for_diff_row, total_diff_rows,
 };
 use crate::theme::Theme;
-use crate::ui::badge_text_style;
+use crate::ui::{badge_text_style, sanitize_terminal_text};
 
 /// Right-border track rectangle inside the diff frame, leaving corners intact.
 pub(super) fn scrollbar_rect(pane_area: Rect, enabled: bool) -> Rect {
@@ -267,7 +267,7 @@ fn build_pane_title(app: &AppState) -> String {
         AuditMode::Aur => "DIFF & AST FINDINGS",
     };
 
-    match (app.active_package(), app.active_file()) {
+    let title = match (app.active_package(), app.active_file()) {
         (Some(pkg), Some(file)) => {
             if app.report.mode == AuditMode::Cargo {
                 format!(
@@ -286,7 +286,8 @@ fn build_pane_title(app: &AppState) -> String {
         }
         (Some(pkg), None) => format!(" {prefix} — {} ", pkg.name.to_uppercase()),
         _ => format!(" {prefix} "),
-    }
+    };
+    sanitize_terminal_text(&title).into_owned()
 }
 
 /// Builds styled diff rows and inline 3-row AST callout cards for file.
@@ -306,7 +307,7 @@ fn build_diff_lines<'a>(
 
         out.push(
             Line::from(Span::styled(
-                format!(" {} ", hunk.header),
+                format!(" {} ", sanitize_terminal_text(&hunk.header)),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
@@ -376,7 +377,10 @@ fn render_diff_line<'a>(
             format!("{marker} "),
             Style::default().fg(code_fg).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(line.content.as_str(), Style::default().fg(code_fg)),
+        Span::styled(
+            sanitize_terminal_text(&line.content),
+            Style::default().fg(code_fg),
+        ),
     ])
     .style(Style::default().bg(theme.bg))
 }
@@ -426,10 +430,15 @@ fn push_callout_lines<'a>(
     ]));
 
     // Row 2: Text-only severity badge + truncated message padded to the right border.
-    let badge_text = format!("[{} {}]", finding.rule_id, finding.severity.badge());
+    let badge_text = format!(
+        "[{} {}]",
+        sanitize_terminal_text(&finding.rule_id),
+        finding.severity.badge()
+    );
     let badge_len = badge_text.chars().count();
     let msg_budget = box_inner.saturating_sub(prefix_len + badge_len + 3);
-    let msg = truncate_chars(&finding.message, msg_budget);
+    let clean_msg = sanitize_terminal_text(&finding.message);
+    let msg = truncate_chars(&clean_msg, msg_budget);
     let msg_len = msg.chars().count();
     let used = prefix_len + badge_len + 2 + msg_len;
     let right_pad = " ".repeat(box_inner.saturating_sub(used));
@@ -742,5 +751,188 @@ mod tests {
         terminal
             .draw(|frame| render(frame, frame.area(), &app, &theme))
             .expect("large diff pane should render");
+    }
+
+    #[test]
+    fn diff_pane_expands_tabs_and_sanitizes_control_chars_in_buffer() {
+        use auditor_core::model::{
+            AnalyzerKind, AuditReport, Decision, DiffHunk, PackageAudit, RiskBand,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let report = AuditReport {
+            mode: AuditMode::Aur,
+            command: "audit aur".to_string(),
+            dry_run: true,
+            risk_score: 50,
+            risk_band: RiskBand::Medium,
+            decision: Decision::Pending,
+            packages: vec![
+                PackageAudit {
+                    name: "brave-bin".to_string(),
+                    old_version: None,
+                    new_version: "1.101.63-1".to_string(),
+                    dependency_path: vec![],
+                    status_note: None,
+                    decision: Decision::Pending,
+                    files: vec![FileAudit {
+                        path: "PKGBUILD".to_string(),
+                        is_new: true,
+                        analyzer: AnalyzerKind::TreeSitterBash,
+                        hunks: vec![DiffHunk {
+                            header: "@@ -0,0 +1,6 @@".to_string(),
+                            lines: vec![
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(1),
+                                    kind: DiffLineKind::Added,
+                                    content: "\tgtk3".to_string(),
+                                },
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(2),
+                                    kind: DiffLineKind::Added,
+                                    content: "\t\tinstall -Dm0644".to_string(),
+                                },
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(3),
+                                    kind: DiffLineKind::Added,
+                                    content: "ab\tc".to_string(),
+                                },
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(4),
+                                    kind: DiffLineKind::Added,
+                                    content: "foo\rbar".to_string(),
+                                },
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(5),
+                                    kind: DiffLineKind::Added,
+                                    content: "safe\x1b[31mred".to_string(),
+                                },
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(6),
+                                    kind: DiffLineKind::Added,
+                                    content: "null\0byte".to_string(),
+                                },
+                            ],
+                        }],
+                        findings: vec![Finding {
+                            rule_id: "R-AUR01".to_string(),
+                            severity: Severity::Warn,
+                            analyzer: AnalyzerKind::TreeSitterBash,
+                            line: Some(1),
+                            message: "tab\there\x1b[2K".to_string(),
+                        }],
+                    }],
+                },
+                PackageAudit {
+                    name: "bibata-cursor-theme-bin".to_string(),
+                    old_version: None,
+                    new_version: "2.0.7-1".to_string(),
+                    dependency_path: vec![],
+                    status_note: None,
+                    decision: Decision::Pending,
+                    files: vec![FileAudit {
+                        path: "PKGBUILD".to_string(),
+                        is_new: true,
+                        analyzer: AnalyzerKind::TreeSitterBash,
+                        hunks: vec![DiffHunk {
+                            header: "@@ -0,0 +1,2 @@".to_string(),
+                            lines: vec![
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(1),
+                                    kind: DiffLineKind::Added,
+                                    content: "pkgname=bibata".to_string(),
+                                },
+                                DiffLine {
+                                    old_line: None,
+                                    new_line: Some(2),
+                                    kind: DiffLineKind::Added,
+                                    content: "pkgver=2.0.7".to_string(),
+                                },
+                            ],
+                        }],
+                        findings: vec![],
+                    }],
+                },
+            ],
+        };
+
+        let theme = Theme::default();
+        let mut app = AppState::new(report);
+        app.active_pane = ActivePane::Diff;
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("brave-bin diff pane should render");
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                let sym = buf[(x, y)].symbol();
+                assert!(
+                    !sym.chars().any(char::is_control),
+                    "found control character {sym:?} at ({x}, {y})"
+                );
+                screen.push_str(sym);
+            }
+            screen.push('\n');
+        }
+
+        assert!(screen.contains("    gtk3"), "missing expanded single tab");
+        assert!(
+            screen.contains("        install -Dm0644"),
+            "missing expanded double tab"
+        );
+        assert!(screen.contains("ab  c"), "missing tab-stop alignment");
+        assert!(screen.contains("foo\u{FFFD}bar"), "missing CR replacement");
+        assert!(
+            screen.contains("safe\u{FFFD}[31mred"),
+            "missing ESC replacement"
+        );
+        assert!(
+            screen.contains("null\u{FFFD}byte"),
+            "missing NUL replacement"
+        );
+        assert!(
+            screen.contains("tab here\u{FFFD}[2K"),
+            "missing callout sanitization"
+        );
+
+        // Switch to the shorter package and redraw on the same terminal.
+        app.expanded = vec![false, true];
+        app.selected_row = 2;
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("bibata diff pane should render");
+
+        let buf2 = terminal.backend().buffer();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                let sym = buf2[(x, y)].symbol();
+                assert!(
+                    !sym.chars().any(char::is_control),
+                    "found control character {sym:?} after switch at ({x}, {y})"
+                );
+            }
+        }
+        for y in 4..23u16 {
+            for x in 1..79u16 {
+                assert_eq!(
+                    buf2[(x, y)].symbol(),
+                    " ",
+                    "stale cell at ({x}, {y}) after switching package"
+                );
+            }
+        }
     }
 }

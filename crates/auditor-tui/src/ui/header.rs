@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::AppState;
 use crate::theme::Theme;
-use crate::ui::badge_text_style;
+use crate::ui::{badge_text_style, sanitize_terminal_text};
 
 /// Renders the top status bar with counts, risk pill, and gatekeeper state.
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
@@ -56,7 +56,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
 
     if !compact {
         spans.push(Span::styled(
-            app.report.command.as_str(),
+            sanitize_terminal_text(&app.report.command),
             Style::default().fg(theme.fg_muted),
         ));
         spans.push(Span::raw("  "));
@@ -89,6 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     ]);
 
     let (right_text, right_color) = gate_status(app, theme);
+    let right_text = sanitize_terminal_text(right_text);
     let left_width: usize = spans.iter().map(Span::width).sum();
     let right_width = right_text.chars().count() + 1;
 

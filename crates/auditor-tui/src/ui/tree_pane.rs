@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
 use crate::app::{ActivePane, AppState, TreeRow};
 use crate::theme::Theme;
+use crate::ui::sanitize_terminal_text;
 
 /// Renders the left-hand flagged package or dependency tree.
 pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) {
@@ -117,11 +118,12 @@ fn build_package_item<'a>(
     let (sev_tag, sev_color) = severity_tag(pkg.max_severity(), theme);
 
     // Show inline version next to the name only when there is no old->new transition.
-    let display_name = if pkg.old_version.is_none() {
+    let raw_display_name = if pkg.old_version.is_none() {
         format!("{} {}", pkg.name, pkg.new_version)
     } else {
         pkg.name.clone()
     };
+    let display_name = sanitize_terminal_text(&raw_display_name).into_owned();
 
     let left = vec![
         Span::styled(format!(" {arrow}"), Style::default().fg(theme.fg_muted)),
@@ -138,7 +140,7 @@ fn build_package_item<'a>(
     if is_expanded && !pkg.dependency_path.is_empty() {
         let chain = pkg.dependency_path.join(" · ");
         lines.push(Line::from(Span::styled(
-            format!("   via {chain}"),
+            format!("   via {}", sanitize_terminal_text(&chain)),
             Style::default().fg(theme.fg_muted),
         )));
     }
@@ -171,7 +173,10 @@ fn build_file_item<'a>(
 
     let left = vec![
         Span::styled(branch, Style::default().fg(theme.border)),
-        Span::styled(file.path.as_str(), Style::default().fg(theme.accent_dim)),
+        Span::styled(
+            sanitize_terminal_text(&file.path),
+            Style::default().fg(theme.accent_dim),
+        ),
     ];
 
     let right = Span::styled(
@@ -204,10 +209,17 @@ fn package_right_span(pkg: &PackageAudit, theme: &Theme) -> Span<'static> {
                 } else {
                     theme.fg_muted
                 };
-                Span::styled(note.clone(), Style::default().fg(color))
+                Span::styled(
+                    sanitize_terminal_text(note).into_owned(),
+                    Style::default().fg(color),
+                )
             } else if let Some(old) = &pkg.old_version {
                 Span::styled(
-                    format!("{old}→{}", pkg.new_version),
+                    format!(
+                        "{}→{}",
+                        sanitize_terminal_text(old),
+                        sanitize_terminal_text(&pkg.new_version)
+                    ),
                     Style::default().fg(theme.accent_dim),
                 )
             } else {

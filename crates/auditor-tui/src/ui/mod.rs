@@ -5,6 +5,8 @@ mod footer;
 mod header;
 mod tree_pane;
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -12,6 +14,9 @@ use ratatui::widgets::{Block, Borders};
 
 use crate::app::{AppState, LayoutAreas};
 use crate::theme::Theme;
+
+// Number of columns per visual tab stop when expanding literal tabs for Ratatui.
+const TAB_WIDTH: usize = 4;
 
 /// Renders the full 3-pane gatekeeper UI into the frame.
 pub fn render(frame: &mut Frame, app: &mut AppState, theme: &Theme) {
@@ -60,6 +65,33 @@ pub(super) fn badge_text_style(fg: Color, theme: &Theme) -> Style {
     } else {
         Style::default().fg(fg).add_modifier(Modifier::BOLD)
     }
+}
+
+/// Expands tabs to fixed tab stops and replaces other control chars to prevent cursor desync.
+pub(super) fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
+    if !input.chars().any(char::is_control) {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut col = 0usize;
+    for ch in input.chars() {
+        if ch == '\t' {
+            let spaces = TAB_WIDTH - (col % TAB_WIDTH);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else if ch.is_control() {
+            out.push('\u{FFFD}');
+            col += 1;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -143,5 +175,89 @@ mod tests {
 
         let screen = render_to_string(&mut app, &mono, 40, 12);
         assert!(!screen.trim().is_empty());
+    }
+
+    #[test]
+    fn sanitize_terminal_text_borrows_clean_strings_and_expands_tabs_and_controls() {
+        assert!(matches!(
+            sanitize_terminal_text("plain ascii 123"),
+            Cow::Borrowed("plain ascii 123")
+        ));
+        assert_eq!(sanitize_terminal_text("\tgtk3"), "    gtk3");
+        assert_eq!(sanitize_terminal_text("\t\tx"), "        x");
+        assert_eq!(sanitize_terminal_text("a\tb"), "a   b");
+        assert_eq!(sanitize_terminal_text("ab\tc"), "ab  c");
+        assert_eq!(sanitize_terminal_text("abcd\te"), "abcd    e");
+        assert_eq!(
+            sanitize_terminal_text("a\rb\x1bc\0d\x7fe\u{009b}f"),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f"
+        );
+    }
+
+    #[test]
+    fn full_render_sanitizes_control_chars_across_all_panes() {
+        use auditor_core::model::{
+            AnalyzerKind, AuditReport, Decision, DiffHunk, DiffLine, DiffLineKind, FileAudit,
+            Finding, PackageAudit, RiskBand, Severity,
+        };
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit\tcargo\x1b[31m".to_string(),
+            dry_run: true,
+            risk_score: 50,
+            risk_band: RiskBand::Medium,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "pkg\tname\x1b[31m".to_string(),
+                old_version: None,
+                new_version: "1.0.0".to_string(),
+                dependency_path: vec!["root\tdep\x1b[31m".to_string()],
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "build\t.rs\x1b[31m".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: vec![DiffHunk {
+                        header: "@@\t-0,0 +1,1\x1b[31m @@".to_string(),
+                        lines: vec![DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: DiffLineKind::Added,
+                            content: "\tlet x = 1;\x1b[31m".to_string(),
+                        }],
+                    }],
+                    findings: vec![Finding {
+                        rule_id: "R-RS01".to_string(),
+                        severity: Severity::Warn,
+                        analyzer: AnalyzerKind::SynAst,
+                        line: Some(1),
+                        message: "bad\tmsg\x1b[31m".to_string(),
+                    }],
+                }],
+            }],
+        };
+
+        let theme = Theme::default();
+        let mut app = AppState::new(report);
+        app.status_message = Some("status\tmsg\x1b[31m".to_string());
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, &mut app, &theme))
+            .expect("frame should render without panicking");
+
+        let buffer = terminal.backend().buffer();
+        for y in 0..34u16 {
+            for x in 0..120u16 {
+                let sym = buffer[(x, y)].symbol();
+                assert!(
+                    !sym.chars().any(char::is_control),
+                    "found control character {sym:?} at ({x}, {y})"
+                );
+            }
+        }
     }
 }
