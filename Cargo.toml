@@ -24,6 +24,10 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 similar = "2"
 syn = { version = "2", features = ["full", "visit"] }
 tar = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 
 [profile.release]
 opt-level = 3
