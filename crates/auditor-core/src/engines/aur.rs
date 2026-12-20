@@ -1,8 +1,10 @@
 //! AUR RPC v5 client, PKGBUILD fetcher, and local revision audit engine.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use directories::ProjectDirs;
@@ -48,6 +50,12 @@ pub enum AurError {
 
     #[error("AUR cache error: {0}")]
     Cache(String),
+
+    #[error("{0}")]
+    UnsupportedPlatform(String),
+
+    #[error("AUR tool error: {0}")]
+    Command(String),
 }
 
 /// Top-level JSON envelope returned by the AUR RPC v5 API.
@@ -118,6 +126,13 @@ pub struct CachedAurRevision {
     pub version: String,
     pub maintainer: Option<String>,
     pub files: AurFetchedFiles,
+}
+
+/// Target AUR package discovered locally or requested by the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurTarget {
+    pub name: String,
+    pub installed_version: Option<String>,
 }
 
 /// Converts package names into AUR RPC arg[] query pairs, skipping blanks.
@@ -561,6 +576,149 @@ pub fn build_aur_file_audits(
     files
 }
 
+/// True when /etc/os-release identifies Arch Linux or an Arch derivative.
+pub fn is_arch_os_release(content: &str) -> bool {
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let cleaned = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        if key == "ID" && cleaned.eq_ignore_ascii_case("arch") {
+            return true;
+        }
+        if key == "ID_LIKE"
+            && cleaned
+                .split_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("arch"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifies the host runs an Arch-based Linux environment with pacman available.
+pub fn ensure_arch_environment() -> Result<(), AurError> {
+    if !cfg!(target_os = "linux") {
+        return Err(AurError::UnsupportedPlatform(
+            "AUR auditing requires Arch Linux (or an Arch-based distro with `pacman`). \
+             Use `audit cargo` on this OS, or preview AUR mode with `--demo aur`."
+                .to_string(),
+        ));
+    }
+
+    match Command::new("pacman").arg("--version").output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(_) => Err(AurError::UnsupportedPlatform(
+            "Found `pacman`, but it did not respond normally. \
+             AUR auditing requires a working Arch-based environment (or try `--demo aur`)."
+                .to_string(),
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let is_arch = fs::read_to_string("/etc/os-release")
+                .map(|content| is_arch_os_release(&content))
+                .unwrap_or(false);
+            let message = if is_arch {
+                "Arch Linux was detected, but `pacman` was not found in PATH."
+            } else {
+                "AUR auditing requires Arch Linux (or an Arch-based distro with `pacman`). \
+                 Run `audit cargo` on this system, or preview AUR mode with `--demo aur`."
+            };
+            Err(AurError::UnsupportedPlatform(message.to_string()))
+        }
+        Err(err) => Err(AurError::Command(format!(
+            "Failed to invoke `pacman --version`: {err}"
+        ))),
+    }
+}
+
+/// Parses pacman -Qm output lines (<pkgname> <version>) into AurTarget entries.
+pub fn parse_pacman_qm_output(stdout: &str) -> Vec<AurTarget> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let name = parts.next()?;
+            let installed_version = parts.next().map(ToString::to_string);
+            Some(AurTarget {
+                name: name.to_string(),
+                installed_version,
+            })
+        })
+        .collect()
+}
+
+/// Runs pacman -Qm to list installed foreign (AUR) packages and versions.
+pub fn list_installed_aur_packages() -> Result<Vec<AurTarget>, AurError> {
+    ensure_arch_environment()?;
+
+    let output = Command::new("pacman")
+        .arg("-Qm")
+        .output()
+        .map_err(|err| AurError::Command(format!("Failed to execute `pacman -Qm`: {err}")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    if !output.status.success() {
+        // `pacman -Qm` exits with status 1 and empty output when no foreign packages exist.
+        if stdout.trim().is_empty() && stderr.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(AurError::Command(format!(
+            "'pacman -Qm' failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    Ok(parse_pacman_qm_output(&stdout))
+}
+
+/// Merges optional requested package names with installed pacman -Qm versions.
+fn merge_requested_targets<S: AsRef<str>>(
+    requested: &[S],
+    installed: Vec<AurTarget>,
+) -> Vec<AurTarget> {
+    let cleaned: Vec<&str> = requested
+        .iter()
+        .map(|name| name.as_ref().trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+
+    if cleaned.is_empty() {
+        return installed;
+    }
+
+    let installed_versions: BTreeMap<String, String> = installed
+        .into_iter()
+        .filter_map(|target| target.installed_version.map(|ver| (target.name, ver)))
+        .collect();
+
+    let mut targets = Vec::with_capacity(cleaned.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for name in cleaned {
+        if !seen.insert(name) {
+            continue;
+        }
+        targets.push(AurTarget {
+            name: name.to_string(),
+            installed_version: installed_versions.get(name).cloned(),
+        });
+    }
+
+    targets
+}
+
+/// Discovers AUR packages from explicit names or installed pacman -Qm entries.
+pub fn resolve_aur_targets<S: AsRef<str>>(requested: &[S]) -> Result<Vec<AurTarget>, AurError> {
+    let installed = list_installed_aur_packages()?;
+    Ok(merge_requested_targets(requested, installed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,5 +1081,73 @@ install="$dynamic_var.install"
         assert_eq!(files[0].findings.len(), 1);
         assert_eq!(files[0].hunks.len(), 1);
         assert_eq!(files[0].hunks[0].lines[0].new_line, Some(1));
+    }
+
+    #[test]
+    fn detects_arch_and_arch_derivative_os_release_files() {
+        let arch = "NAME=\"Arch Linux\"\nID=arch\n";
+        assert!(is_arch_os_release(arch));
+
+        let derivative = "NAME=\"CachyOS\"\nID=cachyos\nID_LIKE=\"arch linux\"\n";
+        assert!(is_arch_os_release(derivative));
+
+        let ubuntu = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n";
+        assert!(!is_arch_os_release(ubuntu));
+    }
+
+    #[test]
+    fn parses_pacman_qm_output_lines() {
+        let stdout = "yay-bin 12.4.2-1\nparu 2.0.4-1\n\n";
+        let targets = parse_pacman_qm_output(stdout);
+        assert_eq!(
+            targets,
+            vec![
+                AurTarget {
+                    name: "yay-bin".to_string(),
+                    installed_version: Some("12.4.2-1".to_string()),
+                },
+                AurTarget {
+                    name: "paru".to_string(),
+                    installed_version: Some("2.0.4-1".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn merges_requested_targets_with_installed_versions_and_deduplicates() {
+        let installed = vec![
+            AurTarget {
+                name: "yay".to_string(),
+                installed_version: Some("12.4.1-1".to_string()),
+            },
+            AurTarget {
+                name: "paru".to_string(),
+                installed_version: Some("2.0.4-1".to_string()),
+            },
+        ];
+
+        // Empty request falls back to all installed foreign packages.
+        let empty: [&str; 0] = [];
+        assert_eq!(
+            merge_requested_targets(&empty, installed.clone()),
+            installed
+        );
+
+        // Explicit request keeps order, deduplicates, and attaches known installed versions.
+        let merged = merge_requested_targets(&[" yay ", "new-pkg", "yay", ""], installed);
+        assert_eq!(
+            merged,
+            vec![
+                AurTarget {
+                    name: "yay".to_string(),
+                    installed_version: Some("12.4.1-1".to_string()),
+                },
+                AurTarget {
+                    name: "new-pkg".to_string(),
+                    installed_version: None,
+                },
+            ]
+        );
     }
 }
