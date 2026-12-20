@@ -112,7 +112,7 @@ fn build_package_item<'a>(
     } else if is_expanded {
         "▼ "
     } else {
-        "▸ "
+        "▶ "
     };
 
     let (sev_tag, sev_color) = severity_tag(pkg.max_severity(), theme);
@@ -325,5 +325,39 @@ mod tests {
         assert_eq!(selected_cell.symbol(), " ");
         assert_eq!(selected_cell.bg, theme.selection_bg);
         assert!(!selected_cell.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn expanded_and_collapsed_package_rows_use_matched_large_triangles() {
+        assert_eq!(Span::raw("▼ ").width(), 2);
+        assert_eq!(Span::raw("▶ ").width(), 2);
+
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+
+        let buf = render_tree_buffer(&mut app, &theme);
+
+        // Package 0 is expanded at y=1; its arrow must be the large down-pointing triangle.
+        assert_eq!(buf[(2, 1)].symbol(), "▼");
+
+        let mut saw_collapsed_arrow = false;
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                assert_ne!(sym, "▸", "found small right arrow at ({x}, {y})");
+                assert_ne!(sym, "▾", "found small down arrow at ({x}, {y})");
+            }
+            if buf[(2, y)].symbol() == "▶" {
+                saw_collapsed_arrow = true;
+            }
+        }
+        assert!(
+            saw_collapsed_arrow,
+            "expected at least one collapsed large right arrow"
+        );
     }
 }
