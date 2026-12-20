@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use auditor_core::engines::aur::AurAuditOptions;
 use auditor_core::engines::cargo::CargoAuditOptions;
 use auditor_core::model::AuditMode;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -49,7 +50,7 @@ impl Cli {
             .as_ref()
             .map(|Command::Audit(args)| match &args.target {
                 AuditTarget::Cargo { .. } => AuditMode::Cargo,
-                AuditTarget::Aur => AuditMode::Aur,
+                AuditTarget::Aur { .. } => AuditMode::Aur,
             })
     }
 
@@ -64,7 +65,7 @@ impl Cli {
             match &self.command {
                 Some(Command::Audit(args)) => match &args.target {
                     AuditTarget::Cargo { .. } => "audit cargo",
-                    AuditTarget::Aur => "audit aur",
+                    AuditTarget::Aur { .. } => "audit aur",
                 },
                 None => "supply-chain-auditor",
             }
@@ -103,6 +104,26 @@ impl Cli {
 
         options
     }
+
+    /// Builds AurAuditOptions from CLI arguments when auditing AUR packages.
+    pub fn aur_options(&self) -> AurAuditOptions {
+        let mut options = AurAuditOptions {
+            dry_run: self.dry_run,
+            ..Default::default()
+        };
+
+        if let Some(Command::Audit(args)) = &self.command
+            && let AuditTarget::Aur {
+                packages,
+                cache_dir,
+            } = &args.target
+        {
+            options.packages = packages.clone();
+            options.cache_dir = cache_dir.clone();
+        }
+
+        options
+    }
 }
 
 /// Top-level CLI subcommands
@@ -133,7 +154,13 @@ pub enum AuditTarget {
         no_fetch: bool,
     },
     /// Audit Arch User Repository packages (`PKGBUILD` and `.install` hooks).
-    Aur,
+    Aur {
+        /// Specific AUR package names to audit (defaults to installed 'pacman -Qm' packages).
+        packages: Vec<String>,
+        /// Override the local AUR revision cache directory (defaults to XDG data dir).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
 }
 
 /// CLI theme override choices.
@@ -238,5 +265,27 @@ mod tests {
         assert_eq!(opts.manifest_path, PathBuf::from("demo/Cargo.toml"));
         assert!(!opts.run_fetch);
         assert!(opts.dry_run);
+    }
+
+    #[test]
+    fn parses_audit_aur_packages_and_cache_dir_flags() {
+        let cli = Cli::try_parse_from([
+            "supply-chain-auditor",
+            "audit",
+            "aur",
+            "yay",
+            "paru-bin",
+            "--cache-dir",
+            "/tmp/aur-cache",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("audit aur flags and positional packages should parse");
+
+        let opts = cli.aur_options();
+        assert_eq!(opts.packages, vec!["yay", "paru-bin"]);
+        assert_eq!(opts.cache_dir, Some(PathBuf::from("/tmp/aur-cache")));
+        assert!(opts.dry_run);
+        assert!(cli.json);
     }
 }

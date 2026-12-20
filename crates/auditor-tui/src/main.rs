@@ -11,6 +11,7 @@ use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
+use auditor_core::engines::aur::{AurAuditOptions, audit_aur};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
 use auditor_core::scoring::apply_report_score;
@@ -57,7 +58,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
         } else if mode == AuditMode::Cargo {
             run_cargo_audit_async(args.cargo_options()).await?
         } else {
-            empty_report(mode, args.command_label(), args.dry_run)
+            run_aur_audit_async(args.aur_options()).await?
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
         report
@@ -79,7 +80,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
     };
 
     if final_report.decision == Decision::Aborted || final_report.has_critical() {
-        Ok(ExitCode::from(EXIT_BLOCKED))
+        Ok(exit_code_for_report(&final_report))
     } else {
         Ok(ExitCode::SUCCESS)
     }
@@ -106,6 +107,20 @@ async fn run_cargo_audit_async(options: CargoAuditOptions) -> Result<AuditReport
         .await
         .context("Cargo audit worker task panicked")?
         .map_err(Into::into)
+}
+
+/// Maps a finished report to its CLI exit code (0 clean/approved, 2 blocked).
+fn exit_code_for_report(report: &AuditReport) -> ExitCode {
+    if report.decision == Decision::Aborted || report.has_critical() {
+        ExitCode::from(EXIT_BLOCKED)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Runs the async AUR audit and maps errors for CLI reporting.
+async fn run_aur_audit_async(options: AurAuditOptions) -> Result<AuditReport> {
+    audit_aur(&options).await.map_err(Into::into)
 }
 
 /// RAII guard that enables terminal mouse capture and always disables it on exit.
@@ -209,4 +224,73 @@ async fn tui_event_loop(
     }
 
     Ok(app.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auditor_core::model::{AnalyzerKind, FileAudit, Finding, PackageAudit, Severity};
+
+    #[test]
+    fn exit_code_is_success_for_clean_and_warning_reports() {
+        let mut report = empty_report(AuditMode::Aur, "audit aur --dry-run".to_string(), true);
+        assert_eq!(exit_code_for_report(&report), ExitCode::SUCCESS);
+
+        report.packages.push(PackageAudit {
+            name: "warn-pkg".to_string(),
+            old_version: None,
+            new_version: "1.0.0-1".to_string(),
+            dependency_path: Vec::new(),
+            status_note: None,
+            decision: Decision::Pending,
+            files: vec![FileAudit {
+                path: "PKGBUILD".to_string(),
+                is_new: true,
+                analyzer: AnalyzerKind::TreeSitterBash,
+                hunks: Vec::new(),
+                findings: vec![Finding {
+                    rule_id: "R-AUR03".to_string(),
+                    severity: Severity::Warn,
+                    analyzer: AnalyzerKind::TreeSitterBash,
+                    line: Some(5),
+                    message: "SKIP checksum".to_string(),
+                }],
+            }],
+        });
+        assert_eq!(exit_code_for_report(&report), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn exit_code_is_blocked_for_critical_or_aborted_reports() {
+        let mut aborted = empty_report(AuditMode::Aur, "audit aur --dry-run".to_string(), true);
+        aborted.decision = Decision::Aborted;
+        assert_eq!(exit_code_for_report(&aborted), ExitCode::from(EXIT_BLOCKED));
+
+        let mut critical = empty_report(AuditMode::Aur, "audit aur --dry-run".to_string(), true);
+        critical.packages.push(PackageAudit {
+            name: "evil-pkg".to_string(),
+            old_version: None,
+            new_version: "1.0.0-1".to_string(),
+            dependency_path: Vec::new(),
+            status_note: None,
+            decision: Decision::Pending,
+            files: vec![FileAudit {
+                path: "PKGBUILD".to_string(),
+                is_new: true,
+                analyzer: AnalyzerKind::TreeSitterBash,
+                hunks: Vec::new(),
+                findings: vec![Finding {
+                    rule_id: "R-SH01".to_string(),
+                    severity: Severity::Critical,
+                    analyzer: AnalyzerKind::TreeSitterBash,
+                    line: Some(8),
+                    message: "Remote piped execution".to_string(),
+                }],
+            }],
+        });
+        assert_eq!(
+            exit_code_for_report(&critical),
+            ExitCode::from(EXIT_BLOCKED)
+        );
+    }
 }
