@@ -1,7 +1,9 @@
 //! Interactive TUI state for pane focus, tree navigation, diff scrolling, and decisions.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use auditor_core::config::{QuarantineList, save_quarantine_to_path};
 use auditor_core::model::{AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -76,6 +78,9 @@ pub struct AppState {
     pub dragging_scrollbar: bool,
     last_tree_scroll: Option<(Instant, ScrollDir)>,
     pub status_message: Option<String>,
+    pub quarantine: QuarantineList,
+    // None keeps quarantine changes in-memory only.
+    quarantine_path: Option<PathBuf>,
     pub should_quit: bool,
 }
 
@@ -99,11 +104,38 @@ impl AppState {
             dragging_scrollbar: false,
             last_tree_scroll: None,
             status_message: None,
+            quarantine: QuarantineList::default(),
+            quarantine_path: None,
             should_quit: false,
         }
     }
 
-    /// Replaces the active report after a background audit and resets selection.
+    /// Attaches a loaded quarantine list and optional path, syncing existing decisions.
+    pub fn with_quarantine(
+        mut self,
+        quarantine: QuarantineList,
+        quarantine_path: Option<PathBuf>,
+    ) -> Self {
+        self.quarantine = quarantine;
+        self.quarantine_path = quarantine_path;
+        self.sync_quarantined_decisions();
+        self
+    }
+
+    /// Marks every package in self.quarantine as Decision::Quarantined.
+    fn sync_quarantined_decisions(&mut self) -> usize {
+        let mode = self.report.mode;
+        let mut count = 0usize;
+        for pkg in &mut self.report.packages {
+            if self.quarantine.is_quarantined(mode, &pkg.name) {
+                pkg.decision = Decision::Quarantined;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Replaces the active report when a background audit finishes and resets selection state.
     pub fn apply_report(&mut self, report: AuditReport) {
         let (expanded, selected_row) = initial_selection(&report);
         let pkg_count = report.packages.len();
@@ -120,9 +152,15 @@ impl AppState {
         self.selected_finding = None;
         self.dragging_scrollbar = false;
         self.last_tree_scroll = None;
-        self.status_message = Some(format!(
-            "Audit complete: {pkg_count} crates scanned, {finding_count} findings"
-        ));
+
+        let quarantined_count = self.sync_quarantined_decisions();
+        self.status_message = Some(if quarantined_count > 0 {
+            format!(
+                "Audit complete: {pkg_count} crates scanned, {finding_count} findings, {quarantined_count} quarantined"
+            )
+        } else {
+            format!("Audit complete: {pkg_count} crates scanned, {finding_count} findings")
+        });
     }
 
     /// Ordered list of currently visible package and file rows.
@@ -610,12 +648,20 @@ impl AppState {
         self.diff_scroll = self.finding_jump_scroll(offsets[next_idx]);
     }
 
-    /// Approves the active package unless it has blocking CRITICAL findings.
+    /// Approves the active package unless quarantined or blocked by CRITICAL findings.
     pub fn approve_selected(&mut self) {
         let Some(pkg_idx) = self.active_package_index() else {
             return;
         };
         let pkg = &mut self.report.packages[pkg_idx];
+
+        if pkg.decision == Decision::Quarantined {
+            self.status_message = Some(format!(
+                "Blocked: {} is quarantined — press Q to unquarantine first",
+                pkg.name
+            ));
+            return;
+        }
 
         if pkg.all_findings().any(Finding::blocks_auto_approve) {
             self.status_message = Some(format!(
@@ -629,14 +675,52 @@ impl AppState {
         self.status_message = Some(format!("Approved {}", pkg.name));
     }
 
-    /// Marks the active package quarantined so future installs skip it.
+    /// Toggles quarantine on the active package and persists when configured.
     pub fn quarantine_selected(&mut self) {
         let Some(pkg_idx) = self.active_package_index() else {
             return;
         };
-        let pkg = &mut self.report.packages[pkg_idx];
-        pkg.decision = Decision::Quarantined;
-        self.status_message = Some(format!("Quarantined {}", pkg.name));
+
+        let mode = self.report.mode;
+        let pkg_name = self.report.packages[pkg_idx].name.clone();
+        let was_quarantined = self.report.packages[pkg_idx].decision == Decision::Quarantined
+            || self.quarantine.is_quarantined(mode, &pkg_name);
+
+        if was_quarantined {
+            let removed = self.quarantine.remove(mode, &pkg_name);
+            if let Some(path) = self.quarantine_path.as_deref()
+                && let Err(err) = save_quarantine_to_path(path, &self.quarantine)
+            {
+                if removed {
+                    self.quarantine.add(mode, &pkg_name);
+                }
+                self.status_message = Some(format!("Failed to save quarantine.toml: {err}"));
+                return;
+            }
+            self.report.packages[pkg_idx].decision = Decision::Pending;
+            self.status_message = Some(if self.quarantine_path.is_some() {
+                format!("Unquarantined {pkg_name} (updated quarantine.toml)")
+            } else {
+                format!("Unquarantined {pkg_name}")
+            });
+        } else {
+            let added = self.quarantine.add(mode, &pkg_name);
+            if let Some(path) = self.quarantine_path.as_deref()
+                && let Err(err) = save_quarantine_to_path(path, &self.quarantine)
+            {
+                if added {
+                    self.quarantine.remove(mode, &pkg_name);
+                }
+                self.status_message = Some(format!("Failed to save quarantine.toml: {err}"));
+                return;
+            }
+            self.report.packages[pkg_idx].decision = Decision::Quarantined;
+            self.status_message = Some(if self.quarantine_path.is_some() {
+                format!("Quarantined {pkg_name} (saved to quarantine.toml)")
+            } else {
+                format!("Quarantined {pkg_name}")
+            });
+        }
     }
 
     /// Aborts the session and signals the event loop to exit blocked.
@@ -1348,5 +1432,119 @@ mod tests {
         assert_eq!(tree.selected_row, tree.visible_rows().len() - 1);
         tree.handle_key(key(KeyCode::Home));
         assert_eq!(tree.selected_row, 0);
+    }
+
+    #[test]
+    fn quarantine_toggle_persists_to_disk_and_blocks_approve() {
+        use std::fs;
+
+        use auditor_core::config::load_quarantine_from_path;
+
+        let path = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-app-q-toggle-{}.toml",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let mut state = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ))
+        .with_quarantine(QuarantineList::default(), Some(path.clone()));
+
+        // Select `macro-magic` (non-critical) and quarantine it.
+        state.selected_row = 3;
+        state.handle_key(key(KeyCode::Char('Q')));
+        assert_eq!(state.report.packages[1].decision, Decision::Quarantined);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("saved to quarantine.toml"))
+        );
+
+        let saved = load_quarantine_from_path(&path).expect("quarantine.toml saved");
+        assert!(saved.is_quarantined(AuditMode::Cargo, "macro-magic"));
+
+        // Approving a quarantined package must be blocked until unquarantined.
+        state.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(state.report.packages[1].decision, Decision::Quarantined);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("is quarantined"))
+        );
+
+        // Pressing `Q` again unquarantines and persists the removal.
+        state.handle_key(key(KeyCode::Char('Q')));
+        assert_eq!(state.report.packages[1].decision, Decision::Pending);
+        let updated = load_quarantine_from_path(&path).expect("quarantine.toml updated");
+        assert!(!updated.is_quarantined(AuditMode::Cargo, "macro-magic"));
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn with_quarantine_and_apply_report_restore_quarantined_status() {
+        let mut list = QuarantineList::default();
+        list.add(AuditMode::Cargo, "macro-magic");
+
+        let placeholder = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo --dry-run".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut state = AppState::new(placeholder).with_quarantine(list, None);
+
+        let loaded =
+            demo::build_report(AuditMode::Cargo, "audit cargo --dry-run".to_string(), true);
+        state.apply_report(loaded);
+
+        assert_eq!(state.report.packages[1].decision, Decision::Quarantined);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("1 quarantined"))
+        );
+    }
+
+    #[test]
+    fn quarantine_save_failure_rolls_back_in_memory_state() {
+        use std::fs;
+
+        // Pointing at an existing directory forces fs::write to fail cross-platform.
+        let dir_as_file = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-app-q-err-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir_as_file).expect("create blocking directory");
+
+        let mut state = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ))
+        .with_quarantine(QuarantineList::default(), Some(dir_as_file.clone()));
+
+        state.selected_row = 3;
+        state.handle_key(key(KeyCode::Char('Q')));
+
+        assert_eq!(state.report.packages[1].decision, Decision::Pending);
+        assert!(state.quarantine.is_empty());
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Failed to save quarantine.toml"))
+        );
+
+        let _ = fs::remove_dir_all(&dir_as_file);
     }
 }

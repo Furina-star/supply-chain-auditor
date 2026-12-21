@@ -11,6 +11,7 @@ use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
+use auditor_core::config::{QuarantineList, default_quarantine_path, load_quarantine};
 use auditor_core::engines::aur::{AurAuditOptions, audit_aur, ensure_arch_environment};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
@@ -187,7 +188,11 @@ async fn tui_event_loop(
     background_job: Option<BackgroundAudit>,
     theme: &Theme,
 ) -> Result<AuditReport> {
-    let mut app = AppState::new(report);
+    let (quarantine, quarantine_warning) = match load_quarantine() {
+        Ok(list) => (list, None),
+        Err(err) => (QuarantineList::default(), Some(format!("Warning: {err}"))),
+    };
+    let mut app = AppState::new(report).with_quarantine(quarantine, default_quarantine_path());
     let (mut events, event_tx) = EventHandler::spawn();
 
     if let Some(job) = background_job {
@@ -200,6 +205,9 @@ async fn tui_event_loop(
             let _ = event_tx.send(outcome);
         });
     } else {
+        if let Some(warning) = quarantine_warning {
+            app.status_message = Some(warning);
+        }
         drop(event_tx);
     }
 
