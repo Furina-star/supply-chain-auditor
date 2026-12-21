@@ -3,6 +3,7 @@
 pub mod config;
 pub mod diff;
 pub mod engines;
+pub mod export;
 pub mod model;
 pub mod rules;
 pub mod scoring;
