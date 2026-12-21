@@ -8,10 +8,12 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use crate::config::{ConfigError, CustomRule, load_rules};
 use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
 use crate::model::{
     AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, PackageAudit, RiskBand,
 };
+use crate::rules::CustomRuleRunner;
 use crate::rules::cargo_ast::{CargoTargetKind, analyze_rust_source};
 use crate::scoring::apply_report_score;
 use cargo_metadata::{Metadata, MetadataCommand, Package, PackageId, TargetKind};
@@ -36,6 +38,8 @@ pub enum CargoAuditError {
     Metadata(#[from] cargo_metadata::Error),
     #[error("Command '{command}' failed: {message}")]
     CommandFailed { command: String, message: String },
+    #[error("Custom rules error: {0}")]
+    Config(#[from] ConfigError),
 }
 
 /// Options controlling a Cargo audit run.
@@ -46,6 +50,8 @@ pub struct CargoAuditOptions {
     pub run_fetch: bool,
     // Optional baseline Cargo.lock content to diff against instead of Git HEAD.
     pub previous_lockfile: Option<String>,
+    // Optional override; None loads from the default XDG rules.toml.
+    pub custom_rules: Option<Vec<CustomRule>>,
 }
 
 impl Default for CargoAuditOptions {
@@ -55,6 +61,7 @@ impl Default for CargoAuditOptions {
             dry_run: false,
             run_fetch: true,
             previous_lockfile: None,
+            custom_rules: None,
         }
     }
 }
@@ -406,6 +413,7 @@ pub fn audit_crate_files(
     old_files: Option<&ExtractedCrateFiles>,
     new_files: &ExtractedCrateFiles,
     is_delta_mode: bool,
+    custom_rules: &CustomRuleRunner,
 ) -> PackageAudit {
     let dependency_path = graph_info
         .map(|info| info.dependency_path.clone())
@@ -421,8 +429,10 @@ pub fn audit_crate_files(
         let is_new_file = old_build.is_none();
         let flag_new_in_delta = is_delta_mode && is_new_file;
 
-        let findings =
+        let mut findings =
             analyze_rust_source(new_build, CargoTargetKind::BuildScript, flag_new_in_delta);
+        findings.extend(custom_rules.scan(new_build, AuditMode::Cargo));
+        findings.sort_by_key(|finding| finding.line.unwrap_or(0));
         let mut hunks = unified_diff(old_build, new_build, DEFAULT_CONTEXT_LINES);
         ensure_finding_hunks(&mut hunks, new_build, &findings, DEFAULT_CONTEXT_LINES);
 
@@ -447,8 +457,10 @@ pub fn audit_crate_files(
         // Emit 'R-RS04' at most once per newly introduced proc-macro crate.
         let flag_new_proc_macro = is_delta_mode && delta.old_version.is_none() && idx == 0;
 
-        let findings =
+        let mut findings =
             analyze_rust_source(new_src, CargoTargetKind::ProcMacro, flag_new_proc_macro);
+        findings.extend(custom_rules.scan(new_src, AuditMode::Cargo));
+        findings.sort_by_key(|finding| finding.line.unwrap_or(0));
         let changed_in_delta = is_delta_mode && old_src != Some(new_src.as_str());
 
         if !findings.is_empty() || changed_in_delta || rel_path == "src/lib.rs" {
@@ -468,17 +480,28 @@ pub fn audit_crate_files(
     // Include `Cargo.toml` diffs when the manifest changed on upgrade or for newly added delta crates.
     if let Some(new_toml) = new_files.cargo_toml.as_deref() {
         let old_toml = old_files.and_then(|old| old.cargo_toml.as_deref());
+        let custom_toml_findings = custom_rules.scan(new_toml, AuditMode::Cargo);
         let toml_changed = old_toml.is_some() && old_toml != Some(new_toml);
         let new_delta_fallback = is_delta_mode && old_toml.is_none() && files.is_empty();
 
-        if toml_changed || new_delta_fallback {
-            let hunks = unified_diff(old_toml, new_toml, DEFAULT_CONTEXT_LINES);
+        if !custom_toml_findings.is_empty() || toml_changed || new_delta_fallback {
+            let mut hunks = unified_diff(old_toml, new_toml, DEFAULT_CONTEXT_LINES);
+            ensure_finding_hunks(
+                &mut hunks,
+                new_toml,
+                &custom_toml_findings,
+                DEFAULT_CONTEXT_LINES,
+            );
             files.push(FileAudit {
                 path: "Cargo.toml".to_string(),
                 is_new: old_toml.is_none(),
-                analyzer: AnalyzerKind::Metadata,
+                analyzer: if custom_toml_findings.is_empty() {
+                    AnalyzerKind::Metadata
+                } else {
+                    AnalyzerKind::Regex
+                },
                 hunks,
-                findings: Vec::new(),
+                findings: custom_toml_findings,
             });
         }
     }
@@ -531,6 +554,12 @@ fn read_git_head_lockfile(workspace_root: &Path) -> Option<String> {
 /// Runs a full zero-execution Cargo audit and returns a scored AuditReport.
 pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAuditError> {
     let manifest_path = resolve_manifest_path(&options.manifest_path);
+
+    // Compile custom rules before running `cargo fetch` so invalid rules.toml fails fast.
+    let custom_rules = match options.custom_rules.as_deref() {
+        Some(rules) => CustomRuleRunner::compile(rules)?,
+        None => CustomRuleRunner::compile(&load_rules()?)?,
+    };
 
     if options.run_fetch {
         run_cargo_fetch(&manifest_path)?;
@@ -613,6 +642,7 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
             old_files.as_ref(),
             &new_files,
             is_delta_mode,
+            &custom_rules,
         ));
     }
 
@@ -847,6 +877,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             Some(&old_files),
             &new_files,
             true,
+            &CustomRuleRunner::default(),
         );
 
         assert_eq!(pkg.dependency_path, vec!["my-app", "hyper-util"]);
@@ -884,12 +915,86 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             ],
         };
 
-        let pkg = audit_crate_files(&delta, Some(&graph_info), None, &new_files, false);
+        let pkg = audit_crate_files(
+            &delta,
+            Some(&graph_info),
+            None,
+            &new_files,
+            false,
+            &CustomRuleRunner::default(),
+        );
 
         assert_eq!(pkg.status_note.as_deref(), Some("proc-macro"));
         // Includes `src/lib.rs` entry point and `src/sneaky.rs` because it has an R-RS01 hit.
         assert_eq!(pkg.files.len(), 2);
         assert!(pkg.all_findings().all(|f| f.rule_id != "R-RS04"));
         assert!(pkg.all_findings().any(|f| f.rule_id == "R-RS01"));
+    }
+
+    #[test]
+    fn audit_crate_files_merges_custom_regex_rules_with_ast_findings() {
+        use crate::config::RuleMode;
+        use crate::model::Severity;
+
+        let runner = CustomRuleRunner::compile(&[
+            CustomRule {
+                id: "R-USER-C1".to_string(),
+                severity: Severity::Warn,
+                mode: RuleMode::Cargo,
+                pattern: "TODO_AUDIT".to_string(),
+                message: "Custom Cargo marker".to_string(),
+            },
+            CustomRule {
+                id: "R-USER-AUR".to_string(),
+                severity: Severity::High,
+                mode: RuleMode::Aur,
+                pattern: "TODO_AUDIT".to_string(),
+                message: "AUR-only marker should not run".to_string(),
+            },
+        ])
+        .expect("custom rules compile");
+
+        let delta = CrateDelta {
+            name: "demo".to_string(),
+            old_version: Some("0.1.0".to_string()),
+            new_version: "0.2.0".to_string(),
+        };
+        let toml_text = "[package]\nname = \"demo\"\n# TODO_AUDIT\n";
+        let old_files = ExtractedCrateFiles {
+            cargo_toml: Some(toml_text.to_string()),
+            build_rs: Some("fn main() {}\n".to_string()),
+            proc_macro_sources: Vec::new(),
+        };
+        let new_files = ExtractedCrateFiles {
+            cargo_toml: Some(toml_text.to_string()),
+            build_rs: Some(
+                "fn main() {\n    // TODO_AUDIT\n    let _ = std::process::Command::new(\"sh\");\n}\n"
+                    .to_string(),
+            ),
+            proc_macro_sources: Vec::new(),
+        };
+
+        let pkg = audit_crate_files(&delta, None, Some(&old_files), &new_files, true, &runner);
+        assert_eq!(pkg.files.len(), 2);
+
+        let build_file = &pkg.files[0];
+        assert_eq!(build_file.path, "build.rs");
+        assert!(build_file.findings.iter().any(|f| f.rule_id == "R-RS01"));
+        assert!(build_file.findings.iter().any(|f| {
+            f.rule_id == "R-USER-C1" && f.line == Some(2) && f.analyzer == AnalyzerKind::Regex
+        }));
+        assert!(
+            build_file
+                .findings
+                .iter()
+                .all(|f| f.rule_id != "R-USER-AUR")
+        );
+
+        let toml_file = &pkg.files[1];
+        assert_eq!(toml_file.path, "Cargo.toml");
+        assert_eq!(toml_file.analyzer, AnalyzerKind::Regex);
+        assert_eq!(toml_file.findings.len(), 1);
+        assert_eq!(toml_file.findings[0].line, Some(3));
+        assert!(!toml_file.hunks.is_empty());
     }
 }
