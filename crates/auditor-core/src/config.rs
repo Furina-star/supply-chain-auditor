@@ -1,6 +1,6 @@
 //! User configuration types and XDG config.toml loader.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,10 @@ const CONFIG_FILE_NAME: &str = "config.toml";
 // Filename for user-defined regex rules inside the config directory.
 const RULES_FILE_NAME: &str = "rules.toml";
 
-/// Errors returned while reading or parsing config.toml or rules.toml.
+// Filename for persisted quarantined package names inside the data directory.
+const QUARANTINE_FILE_NAME: &str = "quarantine.toml";
+
+/// Errors returned while reading or parsing config.toml, rules.toml, or quarantine.toml.
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("Failed to read config file: {0}")]
@@ -35,6 +38,12 @@ pub enum ConfigError {
 
     #[error("Invalid custom rule '{rule_id}': {reason}")]
     InvalidRule { rule_id: String, reason: String },
+
+    #[error("Failed to parse quarantine.toml: {0}")]
+    QuarantineParse(toml::de::Error),
+
+    #[error("Failed to serialize quarantine.toml: {0}")]
+    QuarantineSerialize(String),
 }
 
 /// Color theme preference configured in config.toml.
@@ -103,6 +112,68 @@ pub struct CustomRule {
 #[serde(default)]
 struct RulesFile {
     rule: Vec<CustomRule>,
+}
+
+/// Persistent per-ecosystem blocklist stored in $XDG_DATA_HOME/supply-chain-auditor/quarantine.toml.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuarantineList {
+    pub cargo: BTreeSet<String>,
+    pub aur: BTreeSet<String>,
+}
+
+impl QuarantineList {
+    /// Shared reference to the package set for mode.
+    fn bucket(&self, mode: AuditMode) -> &BTreeSet<String> {
+        match mode {
+            AuditMode::Cargo => &self.cargo,
+            AuditMode::Aur => &self.aur,
+        }
+    }
+
+    /// Mutable reference to the package set for mode.
+    fn bucket_mut(&mut self, mode: AuditMode) -> &mut BTreeSet<String> {
+        match mode {
+            AuditMode::Cargo => &mut self.cargo,
+            AuditMode::Aur => &mut self.aur,
+        }
+    }
+
+    /// Adds package for mode, returning true if newly inserted.
+    pub fn add(&mut self, mode: AuditMode, package: &str) -> bool {
+        let trimmed = package.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let set = self.bucket_mut(mode);
+        // Avoid allocating when the package is already quarantined.
+        if set.contains(trimmed) {
+            return false;
+        }
+        set.insert(trimmed.to_string())
+    }
+
+    /// Removes package for mode, returning true if present.
+    pub fn remove(&mut self, mode: AuditMode, package: &str) -> bool {
+        let trimmed = package.trim();
+        self.bucket_mut(mode).remove(trimmed)
+    }
+
+    /// True when package is quarantined under mode.
+    pub fn is_quarantined(&self, mode: AuditMode, package: &str) -> bool {
+        let trimmed = package.trim();
+        !trimmed.is_empty() && self.bucket(mode).contains(trimmed)
+    }
+
+    /// Total number of quarantined entries across both ecosystems.
+    pub fn len(&self) -> usize {
+        self.cargo.len() + self.aur.len()
+    }
+
+    /// True when no Cargo or AUR packages are quarantined.
+    pub fn is_empty(&self) -> bool {
+        self.cargo.is_empty() && self.aur.is_empty()
+    }
 }
 
 /// Resolves $XDG_CONFIG_HOME/supply-chain-auditor (or the OS equivalent).
@@ -214,6 +285,68 @@ pub fn load_rules() -> Result<Vec<CustomRule>, ConfigError> {
         return Ok(Vec::new());
     };
     load_rules_from_path(&path)
+}
+
+/// Resolves $XDG_DATA_HOME/supply-chain-auditor (or the OS equivalent).
+pub fn default_data_dir() -> Option<PathBuf> {
+    let dirs = ProjectDirs::from("", "", APP_NAME)?;
+    Some(dirs.data_dir().to_path_buf())
+}
+
+/// Default full path to quarantine.toml.
+pub fn default_quarantine_path() -> Option<PathBuf> {
+    Some(default_data_dir()?.join(QUARANTINE_FILE_NAME))
+}
+
+/// Parses raw quarantine.toml text into a QuarantineList, defaulting omitted sections.
+pub fn parse_quarantine(raw: &str) -> Result<QuarantineList, ConfigError> {
+    let list = toml::from_str(raw).map_err(ConfigError::QuarantineParse)?;
+    Ok(list)
+}
+
+/// Loads quarantine.toml from path, returning an empty list if missing.
+pub fn load_quarantine_from_path(path: &Path) -> Result<QuarantineList, ConfigError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        // A missing file simply means no packages have been quarantined yet.
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(QuarantineList::default()),
+        Err(err) => return Err(ConfigError::Io(err)),
+    };
+
+    parse_quarantine(&raw)
+}
+
+/// Loads quarantine.toml from the default XDG data path, returning empty when absent.
+pub fn load_quarantine() -> Result<QuarantineList, ConfigError> {
+    let Some(path) = default_quarantine_path() else {
+        return Ok(QuarantineList::default());
+    };
+    load_quarantine_from_path(&path)
+}
+
+/// Writes list as pretty TOML to path, creating parent directories if needed.
+pub fn save_quarantine_to_path(path: &Path, list: &QuarantineList) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let rendered = toml::to_string_pretty(list)
+        .map_err(|err| ConfigError::QuarantineSerialize(err.to_string()))?;
+    fs::write(path, rendered)?;
+    Ok(())
+}
+
+/// Persists list to the default XDG data path for quarantine.toml.
+pub fn save_quarantine(list: &QuarantineList) -> Result<(), ConfigError> {
+    let path = default_quarantine_path().ok_or_else(|| {
+        ConfigError::Io(std::io::Error::new(
+            ErrorKind::NotFound,
+            "could not resolve XDG data directory for quarantine.toml",
+        ))
+    })?;
+    save_quarantine_to_path(&path, list)
 }
 
 #[cfg(test)]
@@ -410,5 +543,66 @@ message = "Unsafe transmute detected"
         assert_eq!(loaded[0].mode, RuleMode::Cargo);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn quarantine_list_add_remove_lookup_and_mode_isolation() {
+        let mut list = QuarantineList::default();
+        assert!(list.is_empty());
+        assert_eq!(list.len(), 0);
+
+        // Blank entries are ignored; duplicate adds return false.
+        assert!(!list.add(AuditMode::Cargo, "   "));
+        assert!(list.add(AuditMode::Cargo, " fast-serde-ext "));
+        assert!(!list.add(AuditMode::Cargo, "fast-serde-ext"));
+        assert!(list.add(AuditMode::Aur, "sketchy-tool"));
+
+        assert_eq!(list.len(), 2);
+        assert!(!list.is_empty());
+        assert!(list.is_quarantined(AuditMode::Cargo, "fast-serde-ext"));
+        assert!(!list.is_quarantined(AuditMode::Aur, "fast-serde-ext"));
+        assert!(list.is_quarantined(AuditMode::Aur, " sketchy-tool "));
+
+        assert!(list.remove(AuditMode::Cargo, "fast-serde-ext"));
+        assert!(!list.remove(AuditMode::Cargo, "fast-serde-ext"));
+        assert!(!list.is_quarantined(AuditMode::Cargo, "fast-serde-ext"));
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn parse_quarantine_defaults_missing_sections_and_rejects_bad_toml() {
+        let empty = parse_quarantine("").expect("empty quarantine.toml parses cleanly");
+        assert!(empty.is_empty());
+
+        let partial = parse_quarantine("aur = [\"yay-bin\", \"bad-pkg\"]\n")
+            .expect("partial quarantine.toml parses");
+        assert!(partial.cargo.is_empty());
+        assert!(partial.is_quarantined(AuditMode::Aur, "bad-pkg"));
+
+        let broken = parse_quarantine("cargo = [unclosed");
+        assert!(matches!(broken, Err(ConfigError::QuarantineParse(_))));
+    }
+
+    #[test]
+    fn load_and_save_quarantine_from_path_creates_parent_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-quarantine-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("quarantine.toml");
+
+        let missing = load_quarantine_from_path(&path).expect("missing file returns empty list");
+        assert!(missing.is_empty());
+
+        let mut list = QuarantineList::default();
+        list.add(AuditMode::Cargo, "evil-build");
+        list.add(AuditMode::Aur, "bad-pkg-git");
+
+        save_quarantine_to_path(&path, &list).expect("save creates parent dir and writes file");
+        let loaded = load_quarantine_from_path(&path).expect("saved file loads back");
+        assert_eq!(loaded, list);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
