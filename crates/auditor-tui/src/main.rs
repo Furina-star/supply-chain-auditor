@@ -11,7 +11,9 @@ use std::io;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
-use auditor_core::config::{QuarantineList, default_quarantine_path, load_quarantine};
+use auditor_core::config::{
+    QuarantineList, default_data_dir, default_quarantine_path, load_quarantine,
+};
 use auditor_core::engines::aur::{AurAuditOptions, audit_aur, ensure_arch_environment};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::export::export_report_json;
@@ -185,7 +187,10 @@ async fn tui_event_loop(
         Ok(list) => (list, None),
         Err(err) => (QuarantineList::default(), Some(format!("Warning: {err}"))),
     };
-    let mut app = AppState::new(report).with_quarantine(quarantine, default_quarantine_path());
+    let export_dir = default_data_dir().map(|dir| dir.join("exports"));
+    let mut app = AppState::new(report)
+        .with_quarantine(quarantine, default_quarantine_path())
+        .with_export_dir(export_dir);
     let (mut events, event_tx) = EventHandler::spawn();
 
     if let Some(job) = background_job {

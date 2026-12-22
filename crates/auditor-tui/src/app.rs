@@ -1,13 +1,17 @@
 //! Interactive TUI state for pane focus, tree navigation, diff scrolling, and decisions.
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use auditor_core::config::{QuarantineList, save_quarantine_to_path};
 use auditor_core::diff::findings_for_line;
+use auditor_core::export::{
+    ExportError, export_report_json, export_report_markdown, write_export_to_path,
+};
 use auditor_core::model::{
     AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity,
 };
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -94,6 +98,8 @@ pub struct AppState {
     pub quarantine: QuarantineList,
     // None keeps quarantine changes in-memory only.
     quarantine_path: Option<PathBuf>,
+    // Directory where e writes timestamped .json and .md audit logs.
+    export_dir: Option<PathBuf>,
     pub should_quit: bool,
 }
 
@@ -120,6 +126,7 @@ impl AppState {
             status_kind: StatusKind::Info,
             quarantine: QuarantineList::default(),
             quarantine_path: None,
+            export_dir: None,
             should_quit: false,
         }
     }
@@ -133,6 +140,12 @@ impl AppState {
         self.quarantine = quarantine;
         self.quarantine_path = quarantine_path;
         self.sync_quarantined_decisions();
+        self
+    }
+
+    /// Sets the directory used for timestamped JSON and Markdown report exports.
+    pub fn with_export_dir(mut self, export_dir: Option<PathBuf>) -> Self {
+        self.export_dir = export_dir;
         self
     }
 
@@ -275,6 +288,7 @@ impl AppState {
             KeyCode::Char('N') => self.jump_finding(false),
             KeyCode::Char('a') => self.approve_selected(),
             KeyCode::Char('Q') => self.quarantine_selected(),
+            KeyCode::Char('e') => self.export_report(),
             _ => {}
         }
     }
@@ -769,7 +783,43 @@ impl AppState {
         self.set_status(kind, msg);
     }
 
-    /// Aborts the session and signals the event loop to exit blocked.
+    /// Exports the current audit report as timestamped JSON and Markdown logs.
+    pub fn export_report(&mut self) {
+        self.export_report_at(SystemTime::now());
+    }
+
+    /// Exports the current report using an explicit timestamp for deterministic testing.
+    fn export_report_at(&mut self, now: SystemTime) {
+        let Some(dir) = self.export_dir.as_deref() else {
+            self.set_status(StatusKind::Warn, "Export directory unavailable");
+            return;
+        };
+
+        let mode_slug = match self.report.mode {
+            AuditMode::Cargo => "cargo",
+            AuditMode::Aur => "aur",
+        };
+        let stamp = format_utc_timestamp(now);
+        let stem = format!("audit-{mode_slug}-{stamp}");
+
+        let json_path = dir.join(format!("{stem}.json"));
+        let md_path = dir.join(format!("{stem}.md"));
+
+        if let Err(err) = write_export_files(&self.report, &json_path, &md_path) {
+            self.set_status(
+                StatusKind::Error,
+                format!("Failed to export audit report: {err}"),
+            );
+            return;
+        }
+
+        self.set_status(
+            StatusKind::Info,
+            format!("Exported {stem}.json & {stem}.md to {}", dir.display()),
+        );
+    }
+
+    /// Aborts the audit session and signals the event loop to exit with a blocking status.
     pub fn abort(&mut self) {
         self.report.decision = Decision::Aborted;
         self.should_quit = true;
@@ -909,6 +959,47 @@ pub fn total_diff_rows(file: &FileAudit) -> u16 {
     }
 
     row
+}
+
+/// Serializes and atomically writes JSON and Markdown snapshots of report to disk.
+fn write_export_files(
+    report: &AuditReport,
+    json_path: &Path,
+    md_path: &Path,
+) -> Result<(), ExportError> {
+    // Serialize both formats before writing so serialization errors never leave a partial export.
+    let json = export_report_json(report)?;
+    let markdown = export_report_markdown(report);
+    write_export_to_path(json_path, &json)?;
+    write_export_to_path(md_path, &markdown)?;
+    Ok(())
+}
+
+/// Formats a SystemTime as a compact UTC filename stamp (YYYYMMDD-HHMMSSZ).
+fn format_utc_timestamp(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let day_secs = secs % 86_400;
+    let hour = day_secs / 3_600;
+    let minute = (day_secs % 3_600) / 60;
+    let second = day_secs % 60;
+
+    // Howard Hinnant's civil-from-days algorithm avoids adding a datetime dependency.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = u64::try_from(z.rem_euclid(146_097)).unwrap_or(0);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}Z")
 }
 
 #[cfg(test)]
@@ -1648,5 +1739,72 @@ mod tests {
         assert_eq!(state.tree_state.selected(), Some(0));
         assert_eq!(state.diff_scroll, 0);
         assert_eq!(state.selected_finding, None);
+    }
+
+    #[test]
+    fn format_utc_timestamp_handles_epoch_and_leap_day() {
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "19700101-000000Z");
+
+        // 2024-02-29 23:59:59 UTC (19,782 days after epoch + 86,399 seconds).
+        let leap_day = UNIX_EPOCH + Duration::from_secs(19_782 * 86_400 + 86_399);
+        assert_eq!(format_utc_timestamp(leap_day), "20240229-235959Z");
+    }
+
+    #[test]
+    fn export_report_writes_timestamped_json_and_markdown_without_quitting() {
+        let dir = TestTempDir::new("app-export");
+
+        let mut state = cargo_state().with_export_dir(Some(dir.path().to_path_buf()));
+        let fixed_time = UNIX_EPOCH + Duration::from_secs(19_782 * 86_400 + 3_661);
+        state.export_report_at(fixed_time);
+
+        assert!(!state.should_quit);
+        assert_eq!(state.status_kind, StatusKind::Info);
+
+        let json_path = dir.path().join("audit-cargo-20240229-010101Z.json");
+        let md_path = dir.path().join("audit-cargo-20240229-010101Z.md");
+        assert!(json_path.is_file());
+        assert!(md_path.is_file());
+
+        let json_text = fs::read_to_string(&json_path).expect("read exported json");
+        assert!(json_text.contains("\"mode\": \"cargo\""));
+        assert!(json_text.contains("\"command\": \"--demo cargo\""));
+
+        let md_text = fs::read_to_string(&md_path).expect("read exported markdown");
+        assert!(md_text.contains("# Supply-Chain Audit Report"));
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("audit-cargo-20240229-010101Z.json"))
+        );
+    }
+
+    #[test]
+    fn export_key_handles_missing_dir_and_write_errors_without_quitting() {
+        let mut unconfigured = cargo_state();
+        unconfigured.handle_key(key(KeyCode::Char('e')));
+        assert!(!unconfigured.should_quit);
+        assert_eq!(unconfigured.status_kind, StatusKind::Warn);
+        assert_eq!(
+            unconfigured.status_message.as_deref(),
+            Some("Export directory unavailable")
+        );
+
+        // Existing file as export_dir forces create_dir_all to fail cross-platform.
+        let dir = TestTempDir::new("app-export-err");
+        let blocking_file = dir.path().join("not-a-dir");
+        fs::write(&blocking_file, "not a directory").expect("create blocking file");
+
+        let mut failing = cargo_state().with_export_dir(Some(blocking_file));
+        failing.handle_key(key(KeyCode::Char('e')));
+        assert!(!failing.should_quit);
+        assert_eq!(failing.status_kind, StatusKind::Error);
+        assert!(
+            failing
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Failed to export audit report"))
+        );
     }
 }
