@@ -11,7 +11,8 @@ use std::process::Command;
 use crate::config::{ConfigError, CustomRule, load_rules};
 use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
 use crate::model::{
-    AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, PackageAudit, RiskBand,
+    AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, RiskBand,
+    Severity,
 };
 use crate::rules::CustomRuleRunner;
 use crate::rules::cargo_ast::{CargoTargetKind, analyze_rust_source};
@@ -254,6 +255,28 @@ pub struct ExtractedCrateFiles {
     pub build_rs: Option<String>,
     // Sorted (relative_path, content) under src/, populated only for proc-macro crates.
     pub proc_macro_sources: Vec<(String, String)>,
+    // Relative paths truncated at the 2 MiB cap.
+    pub truncated_files: Vec<String>,
+}
+
+impl ExtractedCrateFiles {
+    /// True when rel_path exceeded the extraction size cap and was truncated.
+    fn is_truncated(&self, rel_path: &str) -> bool {
+        self.truncated_files.iter().any(|path| path == rel_path)
+    }
+}
+
+/// Builds a warning finding when an inspected file exceeded the size cap.
+fn truncation_finding(rel_path: &str) -> Finding {
+    Finding {
+        rule_id: "R-SIZE".to_string(),
+        severity: Severity::Warn,
+        analyzer: AnalyzerKind::Metadata,
+        line: Some(1),
+        message: format!(
+            "File `{rel_path}` exceeded the inspection size cap and was truncated; manual review recommended"
+        ),
+    }
 }
 
 /// Resolves Cargo's home dir from $CARGO_HOME or ~/.cargo.
@@ -286,20 +309,21 @@ pub fn find_cached_crate(cargo_home: &Path, name: &str, version: &str) -> Option
 
 /// Runs cargo fetch so registry .crate archives are cached without running build scripts.
 pub fn run_cargo_fetch(manifest_path: &Path) -> Result<(), CargoAuditError> {
+    let command = format!("cargo fetch --manifest-path {}", manifest_path.display());
     let output = Command::new("cargo")
         .arg("fetch")
         .arg("--manifest-path")
         .arg(manifest_path)
         .output()
-        .map_err(|source| CargoAuditError::Io {
-            path: manifest_path.to_path_buf(),
-            source,
+        .map_err(|source| CargoAuditError::CommandFailed {
+            command: command.clone(),
+            message: format!("failed to spawn cargo: {source}"),
         })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(CargoAuditError::CommandFailed {
-            command: format!("cargo fetch --manifest-path {}", manifest_path.display()),
+            command,
             message: if stderr.is_empty() {
                 format!("exited with status {}", output.status)
             } else {
@@ -331,10 +355,11 @@ fn strip_archive_root(path: &Path) -> Option<String> {
     Some(parts[1..].join("/"))
 }
 
-/// Streams only audit-relevant files from a gzipped .crate reader into memory.
-pub fn extract_crate_files_from_reader<R: Read>(
+/// Streams audit-relevant files from a gzipped .crate reader with a per-file byte limit.
+fn extract_crate_files_from_reader_with_limit<R: Read>(
     reader: R,
     include_proc_macro_sources: bool,
+    max_bytes: u64,
 ) -> std::io::Result<ExtractedCrateFiles> {
     let decoder = GzDecoder::new(reader);
     let mut archive = Archive::new(decoder);
@@ -364,11 +389,15 @@ pub fn extract_crate_files_from_reader<R: Read>(
             continue;
         }
 
-        // Cap reads to guard against decompression bombs inside untrusted archives.
+        // Read one byte past the cap to detect decompression bombs or truncated files explicitly.
         let mut bytes = Vec::new();
         entry
-            .take(MAX_INSPECTED_FILE_BYTES)
+            .take(max_bytes.saturating_add(1))
             .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            bytes.truncate(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+            extracted.truncated_files.push(rel_path.clone());
+        }
         let content = String::from_utf8_lossy(&bytes).into_owned();
 
         if is_cargo_toml {
@@ -380,12 +409,25 @@ pub fn extract_crate_files_from_reader<R: Read>(
         }
     }
 
-    // Sort proc-macro source files so TUI ordering and tests remain deterministic.
+    // Sort extracted paths for deterministic output order.
     extracted
         .proc_macro_sources
         .sort_by(|(left, _), (right, _)| left.cmp(right));
+    extracted.truncated_files.sort();
 
     Ok(extracted)
+}
+
+/// Streams only audit-relevant files from a gzipped .crate reader into memory.
+pub fn extract_crate_files_from_reader<R: Read>(
+    reader: R,
+    include_proc_macro_sources: bool,
+) -> std::io::Result<ExtractedCrateFiles> {
+    extract_crate_files_from_reader_with_limit(
+        reader,
+        include_proc_macro_sources,
+        MAX_INSPECTED_FILE_BYTES,
+    )
 }
 
 /// Opens a cached .crate file from disk and streams audit-relevant files into memory.
@@ -432,6 +474,9 @@ pub fn audit_crate_files(
         let mut findings =
             analyze_rust_source(new_build, CargoTargetKind::BuildScript, flag_new_in_delta);
         findings.extend(custom_rules.scan(new_build, AuditMode::Cargo));
+        if new_files.is_truncated("build.rs") {
+            findings.push(truncation_finding("build.rs"));
+        }
         findings.sort_by_key(|finding| finding.line.unwrap_or(0));
         let mut hunks = unified_diff(old_build, new_build, DEFAULT_CONTEXT_LINES);
         ensure_finding_hunks(&mut hunks, new_build, &findings, DEFAULT_CONTEXT_LINES);
@@ -460,6 +505,9 @@ pub fn audit_crate_files(
         let mut findings =
             analyze_rust_source(new_src, CargoTargetKind::ProcMacro, flag_new_proc_macro);
         findings.extend(custom_rules.scan(new_src, AuditMode::Cargo));
+        if new_files.is_truncated(rel_path) {
+            findings.push(truncation_finding(rel_path));
+        }
         findings.sort_by_key(|finding| finding.line.unwrap_or(0));
         let changed_in_delta = is_delta_mode && old_src != Some(new_src.as_str());
 
@@ -480,7 +528,11 @@ pub fn audit_crate_files(
     // Include `Cargo.toml` diffs when the manifest changed on upgrade or for newly added delta crates.
     if let Some(new_toml) = new_files.cargo_toml.as_deref() {
         let old_toml = old_files.and_then(|old| old.cargo_toml.as_deref());
-        let custom_toml_findings = custom_rules.scan(new_toml, AuditMode::Cargo);
+        let mut custom_toml_findings = custom_rules.scan(new_toml, AuditMode::Cargo);
+        let toml_truncated = new_files.is_truncated("Cargo.toml");
+        if toml_truncated {
+            custom_toml_findings.push(truncation_finding("Cargo.toml"));
+        }
         let toml_changed = old_toml.is_some() && old_toml != Some(new_toml);
         let new_delta_fallback = is_delta_mode && old_toml.is_none() && files.is_empty();
 
@@ -495,7 +547,7 @@ pub fn audit_crate_files(
             files.push(FileAudit {
                 path: "Cargo.toml".to_string(),
                 is_new: old_toml.is_none(),
-                analyzer: if custom_toml_findings.is_empty() {
+                analyzer: if toml_truncated || custom_toml_findings.is_empty() {
                     AnalyzerKind::Metadata
                 } else {
                     AnalyzerKind::Regex
@@ -861,6 +913,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             ),
             build_rs: None,
             proc_macro_sources: Vec::new(),
+            ..Default::default()
         };
         let new_files = ExtractedCrateFiles {
             cargo_toml: Some("[package]\nname = \"fast-serde-ext\"\nversion = \"0.4.2\"\n".to_string()),
@@ -869,6 +922,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                     .to_string(),
             ),
             proc_macro_sources: Vec::new(),
+            ..Default::default()
         };
 
         let pkg = audit_crate_files(
@@ -913,6 +967,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                     "pub fn run() { let _ = std::process::Command::new(\"sh\"); }\n".to_string(),
                 ),
             ],
+            ..Default::default()
         };
 
         let pkg = audit_crate_files(
@@ -964,6 +1019,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             cargo_toml: Some(toml_text.to_string()),
             build_rs: Some("fn main() {}\n".to_string()),
             proc_macro_sources: Vec::new(),
+            ..Default::default()
         };
         let new_files = ExtractedCrateFiles {
             cargo_toml: Some(toml_text.to_string()),
@@ -972,6 +1028,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                     .to_string(),
             ),
             proc_macro_sources: Vec::new(),
+            ..Default::default()
         };
 
         let pkg = audit_crate_files(&delta, None, Some(&old_files), &new_files, true, &runner);
@@ -996,5 +1053,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(toml_file.findings.len(), 1);
         assert_eq!(toml_file.findings[0].line, Some(3));
         assert!(!toml_file.hunks.is_empty());
+    }
+
+    #[test]
+    fn extract_and_audit_flags_truncated_oversized_build_script() {
+        let oversized = format!("fn main() {{\n{}\n}}\n", "    let _ = 1;\n".repeat(10));
+        let archive = build_test_crate_archive(&[("big-0.1.0/build.rs", &oversized)]);
+
+        let extracted = extract_crate_files_from_reader_with_limit(archive.as_slice(), false, 64)
+            .expect("oversized archive should extract with truncation");
+        assert_eq!(extracted.truncated_files, vec!["build.rs"]);
+        assert_eq!(extracted.build_rs.as_deref().map(str::len), Some(64));
+
+        let delta = CrateDelta {
+            name: "big".to_string(),
+            old_version: None,
+            new_version: "0.1.0".to_string(),
+        };
+        let pkg = audit_crate_files(
+            &delta,
+            None,
+            None,
+            &extracted,
+            false,
+            &CustomRuleRunner::default(),
+        );
+        assert!(
+            pkg.all_findings()
+                .any(|f| f.rule_id == "R-SIZE" && f.severity == Severity::Warn)
+        );
     }
 }

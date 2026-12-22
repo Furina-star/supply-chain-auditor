@@ -1,9 +1,10 @@
 //! User configuration types and XDG config.toml loader.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use regex::Regex;
@@ -324,17 +325,48 @@ pub fn load_quarantine() -> Result<QuarantineList, ConfigError> {
     load_quarantine_from_path(&path)
 }
 
-/// Writes list as pretty TOML to path, creating parent directories if needed.
-pub fn save_quarantine_to_path(path: &Path, list: &QuarantineList) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
+/// Writes content to path via a sibling temp file and atomic rename.
+pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("state");
+    let pid = std::process::id();
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
+    Ok(())
+}
+
+/// Writes list as pretty TOML to path, creating parent directories if needed.
+pub fn save_quarantine_to_path(path: &Path, list: &QuarantineList) -> Result<(), ConfigError> {
     let rendered = toml::to_string_pretty(list)
         .map_err(|err| ConfigError::QuarantineSerialize(err.to_string()))?;
-    fs::write(path, rendered)?;
+    write_file_atomic(path, rendered.as_bytes())?;
     Ok(())
 }
 
@@ -602,6 +634,41 @@ message = "Unsafe transmute detected"
         save_quarantine_to_path(&path, &list).expect("save creates parent dir and writes file");
         let loaded = load_quarantine_from_path(&path).expect("saved file loads back");
         assert_eq!(loaded, list);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_quarantine_to_path_overwrites_atomically_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-atomic-q-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("quarantine.toml");
+
+        let mut list1 = QuarantineList::default();
+        list1.add(AuditMode::Cargo, "first-crate");
+        save_quarantine_to_path(&path, &list1).expect("initial atomic save succeeds");
+
+        let mut list2 = QuarantineList::default();
+        list2.add(AuditMode::Aur, "second-pkg");
+        save_quarantine_to_path(&path, &list2).expect("overwrite atomic save succeeds");
+        assert_eq!(load_quarantine_from_path(&path).unwrap(), list2);
+
+        let blocking_dir = dir.join("blocking");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        assert!(matches!(
+            save_quarantine_to_path(&blocking_dir, &list2),
+            Err(ConfigError::Io(_))
+        ));
+
+        let leftover_tmp = fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "unexpected leftover temp file");
 
         let _ = fs::remove_dir_all(&dir);
     }

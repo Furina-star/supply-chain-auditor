@@ -1,5 +1,7 @@
 //! Unified diff generation and inline finding anchor helpers.
 
+use std::collections::HashSet;
+
 use similar::{ChangeTag, TextDiff};
 
 use crate::model::{DiffHunk, DiffLine, DiffLineKind, Finding};
@@ -113,21 +115,20 @@ pub fn ensure_finding_hunks(
         return;
     }
 
-    // Collect finding line numbers that are not already covered by an existing hunk.
+    let covered_lines: HashSet<usize> = hunks
+        .iter()
+        .flat_map(|hunk| hunk.lines.iter())
+        .filter_map(|diff_line| diff_line.new_line)
+        .filter_map(|line_no| usize::try_from(line_no).ok())
+        .collect();
+
+    let max_line = source_lines.len();
     let mut missing_lines: Vec<usize> = findings
         .iter()
         .filter_map(|finding| finding.line)
         .filter_map(|line_no| {
             let idx = usize::try_from(line_no).ok()?;
-            if idx == 0 || idx > source_lines.len() {
-                return None;
-            }
-            let already_visible = hunks.iter().any(|hunk| {
-                hunk.lines
-                    .iter()
-                    .any(|diff_line| diff_line.new_line == Some(line_no))
-            });
-            (!already_visible).then_some(idx)
+            (idx >= 1 && idx <= max_line && !covered_lines.contains(&idx)).then_some(idx)
         })
         .collect();
 
@@ -139,7 +140,6 @@ pub fn ensure_finding_hunks(
     missing_lines.dedup();
 
     // Expand each missing line by +/- context_lines and merge overlapping ranges (1-based inclusive).
-    let max_line = source_lines.len();
     let mut windows: Vec<(usize, usize)> = Vec::new();
     for line_no in missing_lines {
         let start = line_no.saturating_sub(context_lines).max(1);
@@ -154,21 +154,45 @@ pub fn ensure_finding_hunks(
         windows.push((start, end));
     }
 
+    // Subtract lines already covered by existing hunks so no `new_line` renders twice.
     for (start, end) in windows {
-        let count = end - start + 1;
-        let lines = (start..=end)
-            .map(|line_no| DiffLine {
-                old_line: None,
-                new_line: u32::try_from(line_no).ok(),
-                kind: DiffLineKind::Context,
-                content: source_lines[line_no - 1].to_string(),
-            })
-            .collect();
-
-        hunks.push(DiffHunk {
-            header: format!("@@ +{start},{count} @@ finding context"),
-            lines,
-        });
+        let mut seg_start: Option<usize> = None;
+        for line_no in start..=end {
+            if covered_lines.contains(&line_no) {
+                if let Some(s) = seg_start.take() {
+                    let count = line_no - s;
+                    let lines = (s..line_no)
+                        .map(|n| DiffLine {
+                            old_line: None,
+                            new_line: u32::try_from(n).ok(),
+                            kind: DiffLineKind::Context,
+                            content: source_lines[n - 1].to_string(),
+                        })
+                        .collect();
+                    hunks.push(DiffHunk {
+                        header: format!("@@ +{s},{count} @@ finding context"),
+                        lines,
+                    });
+                }
+            } else if seg_start.is_none() {
+                seg_start = Some(line_no);
+            }
+        }
+        if let Some(s) = seg_start {
+            let count = end - s + 1;
+            let lines = (s..=end)
+                .map(|n| DiffLine {
+                    old_line: None,
+                    new_line: u32::try_from(n).ok(),
+                    kind: DiffLineKind::Context,
+                    content: source_lines[n - 1].to_string(),
+                })
+                .collect();
+            hunks.push(DiffHunk {
+                header: format!("@@ +{s},{count} @@ finding context"),
+                lines,
+            });
+        }
     }
 
     // Keep hunks in top-to-bottom source order for predictable TUI scrolling.
@@ -270,6 +294,41 @@ mod tests {
         assert_eq!(hunks[1].header, "@@ +13,3 @@ finding context");
         assert_eq!(hunks[1].lines.first().and_then(|l| l.new_line), Some(13));
         assert_eq!(hunks[1].lines.last().and_then(|l| l.new_line), Some(15));
+    }
+
+    #[test]
+    fn ensure_finding_hunks_clips_windows_against_existing_hunks_without_duplicating_lines() {
+        let source = (1..=15)
+            .map(|n| format!("let x{n} = {n};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut hunks = vec![DiffHunk {
+            header: "@@ -1,5 +1,5 @@".to_string(),
+            lines: (1..=5)
+                .map(|n| DiffLine {
+                    old_line: Some(n),
+                    new_line: Some(n),
+                    kind: DiffLineKind::Context,
+                    content: format!("let x{n} = {n};"),
+                })
+                .collect(),
+        }];
+        let findings = [finding_at(Some(4)), finding_at(Some(6))];
+
+        ensure_finding_hunks(&mut hunks, &source, &findings, 2);
+
+        let all_new_lines: Vec<u32> = hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .filter_map(|l| l.new_line)
+            .collect();
+        assert_eq!(all_new_lines.iter().filter(|&&n| n == 4).count(), 1);
+        assert_eq!(all_new_lines.iter().filter(|&&n| n == 5).count(), 1);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[1].header, "@@ +6,3 @@ finding context");
+        assert_eq!(hunks[1].lines.first().and_then(|l| l.new_line), Some(6));
+        assert_eq!(hunks[1].lines.last().and_then(|l| l.new_line), Some(8));
     }
 
     #[test]

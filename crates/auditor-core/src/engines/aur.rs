@@ -392,23 +392,8 @@ pub fn save_cached_revision(
     revision: &CachedAurRevision,
 ) -> Result<(), AurError> {
     let pkg_dir = package_cache_dir(cache_root, package_base)?;
-    fs::create_dir_all(&pkg_dir)?;
 
-    // remove a stale .install file if the package renamed or dropped its install hook.
-    if let Ok(old_meta_raw) = fs::read_to_string(pkg_dir.join(CACHE_META_FILE))
-        && let Ok(old_meta) = toml::from_str::<CachedAurMeta>(&old_meta_raw)
-        && let Some(old_filename) = old_meta.install_filename
-    {
-        let new_filename = revision
-            .files
-            .install_script
-            .as_ref()
-            .map(|script| script.filename.as_str());
-        if new_filename != Some(old_filename.as_str()) && is_safe_cache_segment(&old_filename) {
-            let _ = fs::remove_file(pkg_dir.join(old_filename));
-        }
-    }
-
+    // Validate script path and serialize metadata before creating or removing any files.
     let install_filename = if let Some(script) = &revision.files.install_script {
         if !is_safe_cache_segment(&script.filename) {
             return Err(AurError::Cache(format!(
@@ -416,22 +401,45 @@ pub fn save_cached_revision(
                 script.filename
             )));
         }
-        fs::write(pkg_dir.join(&script.filename), &script.content)?;
         Some(script.filename.clone())
     } else {
         None
     };
 
-    fs::write(pkg_dir.join("PKGBUILD"), &revision.files.pkgbuild)?;
-
     let meta = CachedAurMeta {
         version: revision.version.clone(),
         maintainer: revision.maintainer.clone(),
-        install_filename,
+        install_filename: install_filename.clone(),
     };
     let meta_toml =
         toml::to_string_pretty(&meta).map_err(|err| AurError::Cache(err.to_string()))?;
-    fs::write(pkg_dir.join(CACHE_META_FILE), meta_toml)?;
+
+    let old_install_filename = fs::read_to_string(pkg_dir.join(CACHE_META_FILE))
+        .ok()
+        .and_then(|raw| toml::from_str::<CachedAurMeta>(&raw).ok())
+        .and_then(|old_meta| old_meta.install_filename);
+
+    fs::create_dir_all(&pkg_dir)?;
+
+    if let Some(script) = &revision.files.install_script {
+        crate::config::write_file_atomic(
+            &pkg_dir.join(&script.filename),
+            script.content.as_bytes(),
+        )?;
+    }
+    crate::config::write_file_atomic(
+        &pkg_dir.join("PKGBUILD"),
+        revision.files.pkgbuild.as_bytes(),
+    )?;
+    crate::config::write_file_atomic(&pkg_dir.join(CACHE_META_FILE), meta_toml.as_bytes())?;
+
+    // Remove a stale `.install` file only after the new metadata commits.
+    if let Some(old_filename) = old_install_filename
+        && install_filename.as_deref() != Some(old_filename.as_str())
+        && is_safe_cache_segment(&old_filename)
+    {
+        let _ = fs::remove_file(pkg_dir.join(old_filename));
+    }
 
     Ok(())
 }
@@ -1074,6 +1082,47 @@ install="$dynamic_var.install"
             .expect("load rev2")
             .expect("rev2 should exist");
         assert_eq!(loaded2, rev2);
+
+        let _ = fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn save_cached_revision_preserves_existing_cache_on_invalid_install_name() {
+        let cache_root = temp_cache_dir("invalid-install");
+        let rev1 = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "pkgname=demo\npkgver=1.0.0\n".to_string(),
+                install_script: Some(AurInstallScript {
+                    filename: "demo.install".to_string(),
+                    content: "post_install() { echo hi; }\n".to_string(),
+                }),
+            },
+        };
+        save_cached_revision(&cache_root, "demo", &rev1).expect("save rev1");
+
+        let bad_rev = CachedAurRevision {
+            version: "1.1.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "pkgname=demo\npkgver=1.1.0\n".to_string(),
+                install_script: Some(AurInstallScript {
+                    filename: "../escape.install".to_string(),
+                    content: "evil\n".to_string(),
+                }),
+            },
+        };
+
+        assert!(matches!(
+            save_cached_revision(&cache_root, "demo", &bad_rev),
+            Err(AurError::Cache(_))
+        ));
+        assert!(cache_root.join("demo").join("demo.install").exists());
+        assert_eq!(
+            load_cached_revision(&cache_root, "demo").expect("load intact rev1"),
+            Some(rev1)
+        );
 
         let _ = fs::remove_dir_all(&cache_root);
     }
