@@ -77,6 +77,7 @@ pub enum StatusKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveModal {
     Help,
+    ConfirmCriticalApprove { pkg_idx: usize },
 }
 
 /// Mutable UI state driven by key events and rendered by Ratatui.
@@ -205,6 +206,7 @@ impl AppState {
         self.last_tree_scroll = None;
         self.search_active = false;
         self.search_query.clear();
+        self.active_modal = None;
 
         let quarantined_count = self.sync_quarantined_decisions();
         let unit = match self.report.mode {
@@ -361,6 +363,14 @@ impl AppState {
                 | KeyCode::Char(' ') => self.close_modal(),
                 _ => {}
             },
+            ActiveModal::ConfirmCriticalApprove { pkg_idx } => match key.code {
+                // Require explicit `y`/`Y` so accidental `Enter`/`Space` taps never override `CRITICAL`.
+                KeyCode::Char('y' | 'Y') => self.confirm_critical_approve(pkg_idx),
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q' | 'x') => {
+                    self.cancel_critical_approve(pkg_idx);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -368,7 +378,7 @@ impl AppState {
     pub fn toggle_help(&mut self) {
         self.active_modal = match self.active_modal {
             Some(ActiveModal::Help) => None,
-            None => {
+            _ => {
                 self.dragging_scrollbar = false;
                 Some(ActiveModal::Help)
             }
@@ -378,6 +388,26 @@ impl AppState {
     /// Dismisses any currently open modal overlay.
     pub fn close_modal(&mut self) {
         self.active_modal = None;
+    }
+
+    /// Approves the target package after explicit confirmation of its `CRITICAL` findings.
+    fn confirm_critical_approve(&mut self, pkg_idx: usize) {
+        self.close_modal();
+        let Some(pkg) = self.report.packages.get_mut(pkg_idx) else {
+            return;
+        };
+        pkg.decision = Decision::Approved;
+        let msg = format!("Approved {} (critical findings overridden)", pkg.name);
+        self.set_status(StatusKind::Warn, msg);
+    }
+
+    /// Cancels a pending `CRITICAL` override confirmation while leaving the package pending.
+    fn cancel_critical_approve(&mut self, pkg_idx: usize) {
+        self.close_modal();
+        if let Some(pkg) = self.report.packages.get(pkg_idx) {
+            let msg = format!("Cancelled critical override for {}", pkg.name);
+            self.set_status(StatusKind::Warn, msg);
+        }
     }
 
     /// Enters inline search mode and focuses the tree pane for live package filtering.
@@ -859,7 +889,7 @@ impl AppState {
         self.diff_scroll = self.finding_jump_scroll(offsets[next_idx]);
     }
 
-    /// Approves the active package unless quarantined or blocked by CRITICAL findings.
+    /// Marks the active package approved, or opens confirmation for `CRITICAL` findings.
     pub fn approve_selected(&mut self) {
         let Some(pkg_idx) = self.active_package_index() else {
             return;
@@ -875,11 +905,19 @@ impl AppState {
             return;
         }
 
+        if pkg.decision == Decision::Approved {
+            let msg = format!("{} is already approved", pkg.name);
+            self.set_status(StatusKind::Info, msg);
+            return;
+        }
+
         if pkg.all_findings().any(Finding::blocks_auto_approve) {
             let msg = format!(
-                "Blocked: {} has CRITICAL findings — one-key approve disabled",
+                "Blocked: {} has CRITICAL findings — confirm override to approve",
                 pkg.name
             );
+            self.dragging_scrollbar = false;
+            self.active_modal = Some(ActiveModal::ConfirmCriticalApprove { pkg_idx });
             self.set_status(StatusKind::Error, msg);
             return;
         }
@@ -1307,10 +1345,19 @@ mod tests {
     fn critical_package_blocks_one_key_approve_but_allows_quarantine_and_abort() {
         let mut state = cargo_state();
 
-        // Package 0 (`fast-serde-ext`) has CRITICAL findings -> approve must stay Pending.
+        // Package 0 (`fast-serde-ext`) has CRITICAL findings -> opens confirmation and stays Pending.
         state.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            state.active_modal,
+            Some(ActiveModal::ConfirmCriticalApprove { pkg_idx: 0 })
+        );
         assert_eq!(state.report.packages[0].decision, Decision::Pending);
         assert!(state.status_message.is_some());
+
+        // Dismiss the confirmation modal before testing quarantine and abort.
+        state.handle_key(key(KeyCode::Esc));
+        assert_eq!(state.active_modal, None);
+        assert!(!state.should_quit);
 
         // Quarantine (`Q`) works on any package.
         state.handle_key(key(KeyCode::Char('Q')));
@@ -2135,5 +2182,60 @@ mod tests {
         state.handle_key(key(KeyCode::Esc));
         assert!(state.should_quit);
         assert_eq!(state.report.decision, Decision::Aborted);
+    }
+
+    #[test]
+    fn critical_override_modal_confirms_with_y_and_cancels_with_n_or_esc() {
+        let mut state = cargo_state();
+        state.layout = standard_layout();
+        let t0 = Instant::now();
+
+        state.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(
+            state.active_modal,
+            Some(ActiveModal::ConfirmCriticalApprove { pkg_idx: 0 })
+        );
+        assert_eq!(state.report.packages[0].decision, Decision::Pending);
+
+        // Accidental Enter/Space/a/Q or mouse events must not confirm or mutate state.
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Char('a'),
+            KeyCode::Char('Q'),
+        ] {
+            state.handle_key(key(code));
+        }
+        assert!(!state.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), 5, 5), t0));
+        assert_eq!(
+            state.active_modal,
+            Some(ActiveModal::ConfirmCriticalApprove { pkg_idx: 0 })
+        );
+        assert_eq!(state.report.packages[0].decision, Decision::Pending);
+
+        // Pressing `n` cancels without approving or quitting.
+        state.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(state.active_modal, None);
+        assert_eq!(state.report.packages[0].decision, Decision::Pending);
+        assert_eq!(state.status_kind, StatusKind::Warn);
+        assert!(!state.should_quit);
+
+        // Re-open and confirm with `y` -> approves with warning banner.
+        state.handle_key(key(KeyCode::Char('a')));
+        state.handle_key(key(KeyCode::Char('y')));
+        assert_eq!(state.active_modal, None);
+        assert_eq!(state.report.packages[0].decision, Decision::Approved);
+        assert_eq!(state.status_kind, StatusKind::Warn);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("overridden"))
+        );
+
+        // Pressing `a` again on an already-approved critical package does not re-prompt.
+        state.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(state.active_modal, None);
+        assert_eq!(state.status_kind, StatusKind::Info);
     }
 }

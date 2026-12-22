@@ -1,6 +1,7 @@
 //! Centered modal overlay frame renderer respecting the active UI theme.
 
-use auditor_core::model::Severity;
+use auditor_core::model::{Finding, Severity};
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -16,6 +17,15 @@ const HELP_MAX_WIDTH: u16 = 82;
 
 // Outer height target for the Help & Rule Legend modal.
 const HELP_MAX_HEIGHT: u16 = 21;
+
+// Outer width target for the Critical Override confirmation modal.
+const CONFIRM_MAX_WIDTH: u16 = 70;
+
+// Outer height target for the Critical Override confirmation modal.
+const CONFIRM_MAX_HEIGHT: u16 = 13;
+
+// Maximum number of individual CRITICAL findings previewed inside the override modal.
+const MAX_PREVIEW_FINDINGS: usize = 4;
 
 // Paired left/right keybinding entries rendered on one row of the Help modal.
 struct HelpKeyPair {
@@ -39,7 +49,7 @@ const HELP_KEYS: &[HelpKeyPair] = &[
         left_key: "j/k, ↑/↓",
         left_desc: "Move / scroll",
         right_key: "a",
-        right_desc: "Approve (blocks CRIT)",
+        right_desc: "Approve (CRIT confirms)",
     },
     HelpKeyPair {
         left_key: "Enter/Space",
@@ -151,6 +161,9 @@ pub(super) struct ModalFrame<'a> {
 pub(super) fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     match app.active_modal {
         Some(ActiveModal::Help) => render_help_modal(frame, area, theme),
+        Some(ActiveModal::ConfirmCriticalApprove { pkg_idx }) => {
+            render_critical_override_modal(frame, area, app, pkg_idx, theme);
+        }
         None => {}
     }
 }
@@ -227,6 +240,104 @@ fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
             Span::styled(rule.summary, Style::default().fg(theme.fg)),
         ]));
     }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Renders the Critical Override confirmation dialog listing unresolved `CRITICAL` findings.
+fn render_critical_override_modal(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    pkg_idx: usize,
+    theme: &Theme,
+) {
+    let Some(pkg) = app.report.packages.get(pkg_idx) else {
+        return;
+    };
+
+    let inner = render_frame(
+        frame,
+        area,
+        ModalFrame {
+            title: "CONFIRM CRITICAL OVERRIDE",
+            footer_hint: Some("y Approve  n / Esc Cancel"),
+            border_color: theme.crit,
+            max_width: CONFIRM_MAX_WIDTH,
+            max_height: CONFIRM_MAX_HEIGHT,
+        },
+        theme,
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let critical: Vec<&Finding> = pkg
+        .all_findings()
+        .filter(|finding| finding.blocks_auto_approve())
+        .collect();
+    let crit_count = critical.len();
+    let noun = if crit_count == 1 {
+        "finding"
+    } else {
+        "findings"
+    };
+
+    let mut lines = Vec::with_capacity(MAX_PREVIEW_FINDINGS + 6);
+    lines.push(Line::from(vec![
+        Span::styled(" Package: ", Style::default().fg(theme.fg_muted)),
+        Span::styled(
+            format!(
+                "{} {}",
+                sanitize_terminal_text(&pkg.name),
+                sanitize_terminal_text(&pkg.new_version)
+            ),
+            badge_text_style(theme.fg, theme),
+        ),
+        Span::styled(
+            format!("  ({crit_count} CRITICAL {noun})"),
+            badge_text_style(theme.crit, theme),
+        ),
+    ]));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        " Approving overrides unresolved CRITICAL security findings:",
+        Style::default().fg(theme.fg),
+    )));
+
+    for finding in critical.iter().take(MAX_PREVIEW_FINDINGS) {
+        // Collapse embedded newlines so every finding preview stays on one modal row.
+        let flattened = finding.message.replace(['\r', '\n'], " ");
+        let message = sanitize_terminal_text(&flattened).into_owned();
+        lines.push(Line::from(vec![
+            Span::styled("  • ", Style::default().fg(theme.crit)),
+            Span::styled(
+                format!("[{}] ", sanitize_terminal_text(&finding.rule_id)),
+                badge_text_style(theme.crit, theme),
+            ),
+            Span::styled(message, Style::default().fg(theme.fg)),
+        ]));
+    }
+
+    if crit_count > MAX_PREVIEW_FINDINGS {
+        let extra = crit_count - MAX_PREVIEW_FINDINGS;
+        let extra_noun = if extra == 1 { "finding" } else { "findings" };
+        lines.push(Line::from(Span::styled(
+            format!("  … and {extra} more critical {extra_noun}"),
+            Style::default().fg(theme.fg_muted),
+        )));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(" Press ", Style::default().fg(theme.fg)),
+        Span::styled("y", badge_text_style(theme.crit, theme)),
+        Span::styled(" to override & approve, or ", Style::default().fg(theme.fg)),
+        Span::styled("n", badge_text_style(theme.accent, theme)),
+        Span::styled(" / ", Style::default().fg(theme.fg_muted)),
+        Span::styled("Esc", badge_text_style(theme.accent, theme)),
+        Span::styled(" to cancel.", Style::default().fg(theme.fg)),
+    ]));
 
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -511,5 +622,124 @@ mod tests {
         terminal
             .draw(|frame| render(frame, frame.area(), &app, &theme))
             .expect("help modal should render without panicking at 40x12");
+    }
+
+    #[test]
+    fn critical_override_modal_renders_findings_and_crit_border_at_80x24() {
+        use auditor_core::model::AuditMode;
+
+        use crate::app::ActiveModal;
+        use crate::demo;
+
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        app.active_modal = Some(ActiveModal::ConfirmCriticalApprove { pkg_idx: 0 });
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("override modal should render");
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+
+        // 70x13 centered inside 80x24 places top-left corner at (5, 5).
+        assert_eq!(buf[(5, 5)].symbol(), "╭");
+        assert_eq!(buf[(5, 5)].fg, theme.crit);
+
+        for expected in [
+            "CONFIRM CRITICAL OVERRIDE",
+            "fast-serde-ext",
+            "CRITICAL",
+            "R-RS02",
+            "y Approve",
+            "Esc Cancel",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "expected {expected:?} inside critical override modal:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn critical_override_modal_summarizes_overflow_and_handles_tiny_terminal() {
+        use auditor_core::model::{
+            AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, PackageAudit, RiskBand,
+        };
+
+        use crate::app::ActiveModal;
+
+        let findings: Vec<Finding> = (1..=6)
+            .map(|n| Finding {
+                rule_id: format!("R-RS0{n}"),
+                severity: Severity::Critical,
+                analyzer: AnalyzerKind::SynAst,
+                line: Some(n),
+                message: format!("critical issue {n}\nwith newline"),
+            })
+            .collect();
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 100,
+            risk_band: RiskBand::High,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "danger-crate".to_string(),
+                old_version: None,
+                new_version: "0.1.0".to_string(),
+                dependency_path: Vec::new(),
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "build.rs".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: Vec::new(),
+                    findings,
+                }],
+            }],
+        };
+
+        let theme = Theme::default();
+        let mut app = AppState::new(report);
+        app.active_modal = Some(ActiveModal::ConfirmCriticalApprove { pkg_idx: 0 });
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("overflow override modal should render");
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("6 CRITICAL findings"));
+        assert!(screen.contains("and 2 more critical findings"));
+
+        let tiny_backend = TestBackend::new(40, 12);
+        let mut tiny_term = Terminal::new(tiny_backend).expect("tiny terminal should initialize");
+        tiny_term
+            .draw(|frame| render(frame, frame.area(), &app, &Theme::monochrome()))
+            .expect("tiny override modal should render without panicking");
     }
 }
