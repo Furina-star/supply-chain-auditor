@@ -3,6 +3,7 @@
 mod diff_pane;
 mod footer;
 mod header;
+mod modal;
 mod tree_pane;
 
 use std::borrow::Cow;
@@ -56,6 +57,7 @@ pub fn render(frame: &mut Frame, app: &mut AppState, theme: &Theme) {
     tree_pane::render(frame, body[0], app, theme);
     diff_pane::render(frame, body[1], app, theme);
     footer::render(frame, vertical[2], app, theme);
+    modal::render(frame, root, app, theme);
 }
 
 /// Bold text-only badge style without background fill.
