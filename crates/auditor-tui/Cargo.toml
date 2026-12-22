@@ -14,5 +14,6 @@ clap.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

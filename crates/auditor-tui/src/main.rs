@@ -4,6 +4,7 @@ mod app;
 mod cli;
 mod demo;
 mod event;
+mod gatekeeper;
 mod theme;
 mod ui;
 
@@ -12,7 +13,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
 use auditor_core::config::{
-    QuarantineList, default_data_dir, default_quarantine_path, load_quarantine,
+    AppConfig, QuarantineList, ThemeSetting, default_data_dir, default_quarantine_path,
+    load_config, load_quarantine,
 };
 use auditor_core::engines::aur::{AurAuditOptions, audit_aur, ensure_arch_environment};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
@@ -23,8 +25,9 @@ use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 
 use crate::app::{AppState, StatusKind};
-use crate::cli::Cli;
+use crate::cli::{AuditTarget, Cli, Command, ThemeChoice};
 use crate::event::{AppEvent, EventHandler};
+use crate::gatekeeper::{CargoAction, GatekeeperPlan, build_plan};
 use crate::theme::Theme;
 
 const EXIT_ERROR: u8 = 1;
@@ -53,7 +56,15 @@ async fn run(args: &Cli) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
 
-    let active_theme = Theme::load(args.theme, args.colors_disabled());
+    let app_config = match load_config() {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("warning: {err}; using default config");
+            AppConfig::default()
+        }
+    };
+    let theme_choice = resolve_theme_choice(args.theme, app_config.theme);
+    let active_theme = Theme::load(Some(theme_choice), args.colors_disabled());
 
     let final_report = if args.json {
         let report = if args.demo.is_some() {
@@ -87,10 +98,56 @@ async fn run(args: &Cli) -> Result<ExitCode> {
         run_tui(initial_report, background_job, &active_theme).await?
     };
 
+    if !args.json && args.demo.is_none() {
+        let plan = build_plan(
+            &final_report,
+            cargo_manifest_path(args),
+            CargoAction::Build,
+            app_config.aur_helper,
+        )?;
+        match &plan {
+            GatekeeperPlan::NothingToRun => {}
+            GatekeeperPlan::DryRun(_) => {
+                for preview in plan.previews() {
+                    println!("[dry-run] {preview}");
+                }
+            }
+            GatekeeperPlan::Execute(_) => {
+                // Live execution and approved AUR cache persistence are wired next.
+            }
+        }
+    }
+
     Ok(exit_code_for_report(&final_report))
 }
 
-/// Builds a placeholder report while a background scan runs or for stubbed modes.
+/// Resolves the effective ThemeChoice, letting CLI --theme override config.toml.
+const fn resolve_theme_choice(
+    cli_theme: Option<ThemeChoice>,
+    config_theme: ThemeSetting,
+) -> ThemeChoice {
+    if let Some(choice) = cli_theme {
+        return choice;
+    }
+    match config_theme {
+        ThemeSetting::Default => ThemeChoice::Default,
+        ThemeSetting::Matugen => ThemeChoice::Matugen,
+        ThemeSetting::Auto => ThemeChoice::Auto,
+    }
+}
+
+/// Extracts an explicit --manifest-path from a Cargo CLI invocation, if provided.
+fn cargo_manifest_path(args: &Cli) -> Option<&std::path::Path> {
+    match &args.command {
+        Some(Command::Audit(audit)) => match &audit.target {
+            AuditTarget::Cargo { manifest_path, .. } => manifest_path.as_deref(),
+            AuditTarget::Aur { .. } => None,
+        },
+        None => None,
+    }
+}
+
+/// Builds an empty placeholder report displayed while a background scan runs.
 fn empty_report(mode: AuditMode, command: String, dry_run: bool) -> AuditReport {
     AuditReport {
         mode,
@@ -336,5 +393,25 @@ mod tests {
 
         assert_eq!(cargo_job.status_message(), "Scanning Cargo dependencies...");
         assert_eq!(aur_job.status_message(), "Scanning AUR packages...");
+    }
+
+    #[test]
+    fn resolve_theme_choice_prefers_cli_flag_over_config() {
+        assert_eq!(
+            resolve_theme_choice(Some(ThemeChoice::Default), ThemeSetting::Matugen),
+            ThemeChoice::Default
+        );
+        assert_eq!(
+            resolve_theme_choice(None, ThemeSetting::Matugen),
+            ThemeChoice::Matugen
+        );
+        assert_eq!(
+            resolve_theme_choice(None, ThemeSetting::Auto),
+            ThemeChoice::Auto
+        );
+        assert_eq!(
+            resolve_theme_choice(None, ThemeSetting::Default),
+            ThemeChoice::Default
+        );
     }
 }
