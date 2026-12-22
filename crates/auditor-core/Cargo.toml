@@ -17,6 +17,8 @@ toml.workspace = true
 directories.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
 tree-sitter.workspace = true
 tree-sitter-bash.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
