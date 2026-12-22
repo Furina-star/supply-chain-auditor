@@ -206,15 +206,7 @@ fn is_shell_interpreter(binary: &str) -> bool {
 
 /// True when arg is a decode flag (e.g. -d, -D, --decode, -di).
 fn has_decode_flag(arg: &str) -> bool {
-    if arg == "--decode" || arg == "-decode" {
-        return true;
-    }
-    if let Some(short_flags) = arg.strip_prefix('-')
-        && !short_flags.starts_with('-')
-    {
-        return short_flags.contains('d') || short_flags.contains('D');
-    }
-    false
+    arg == "--decode" || arg == "-decode" || has_short_flag(arg, 'd') || has_short_flag(arg, 'D')
 }
 
 /// True when cmd decodes encoded payloads (like base64 -d or openssl base64 -d).

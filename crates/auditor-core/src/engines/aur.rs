@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use directories::ProjectDirs;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::config::{ConfigError, CustomRule, load_rules};
+use crate::config::{ConfigError, CustomRule};
 use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
 use crate::model::{
     AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, RiskBand,
@@ -20,7 +19,7 @@ use crate::model::{
 };
 use crate::rules::CustomRuleRunner;
 use crate::rules::bash_ast::{scan_install_script, scan_pkgbuild};
-use crate::scoring::apply_report_score;
+use crate::scoring::{apply_report_score, sort_packages_by_risk};
 
 // Base endpoint for AUR RPC v5 package metadata queries.
 const AUR_RPC_INFO_URL: &str = "https://aur.archlinux.org/rpc/v5/info";
@@ -115,11 +114,10 @@ pub struct AurFetchedFiles {
 
 /// Creates a reusable HTTP client configured with a timeout and User-Agent.
 pub fn build_aur_client() -> Result<Client, AurError> {
-    let client = Client::builder()
+    Ok(Client::builder()
         .user_agent(AUR_USER_AGENT)
         .timeout(Duration::from_secs(AUR_HTTP_TIMEOUT_SECS))
-        .build()?;
-    Ok(client)
+        .build()?)
 }
 
 /// Serializable metadata stored in metadata.toml for each cached AUR package.
@@ -319,8 +317,7 @@ pub async fn fetch_aur_package_files(
 
 /// Resolves the default XDG data path for cached AUR revisions.
 pub fn default_aur_cache_dir() -> Option<PathBuf> {
-    let dirs = ProjectDirs::from("", "", "supply-chain-auditor")?;
-    Some(dirs.data_dir().join(AUR_CACHE_SUBDIR))
+    crate::config::default_data_dir().map(|dir| dir.join(AUR_CACHE_SUBDIR))
 }
 
 /// Ensures a cache folder or filename is a single safe path segment.
@@ -807,14 +804,7 @@ pub fn audit_aur_package(
 
 /// Sorts audited AUR packages by risk severity and builds a scored AuditReport.
 fn finalize_aur_report(mut packages: Vec<PackageAudit>, dry_run: bool) -> AuditReport {
-    // Sort highest severity first, then finding count descending, then alphabetically by name.
-    packages.sort_by(|left, right| {
-        right
-            .max_severity()
-            .cmp(&left.max_severity())
-            .then_with(|| right.finding_count().cmp(&left.finding_count()))
-            .then_with(|| left.name.cmp(&right.name))
-    });
+    sort_packages_by_risk(&mut packages);
 
     let command = if dry_run {
         "audit aur --dry-run".to_string()
@@ -837,11 +827,8 @@ fn finalize_aur_report(mut packages: Vec<PackageAudit>, dry_run: bool) -> AuditR
 
 /// Runs a full zero-execution AUR audit and returns a scored AuditReport.
 pub async fn audit_aur(options: &AurAuditOptions) -> Result<AuditReport, AurError> {
-    // Compile custom rules before touching pacman or the network so invalid rules.toml fails fast.
-    let custom_rules = match options.custom_rules.as_deref() {
-        Some(rules) => CustomRuleRunner::compile(rules)?,
-        None => CustomRuleRunner::compile(&load_rules()?)?,
-    };
+    // Compile custom rules before touching `pacman` or the network so invalid `rules.toml` fails fast.
+    let custom_rules = CustomRuleRunner::compile_or_load(options.custom_rules.as_deref())?;
 
     let targets = resolve_aur_targets(&options.packages)?;
     if targets.is_empty() {
@@ -1024,28 +1011,16 @@ install="$dynamic_var.install"
         assert_eq!(extract_install_script_name(injection, "demo", "demo"), None);
     }
 
-    // Creates a unique temp directory for a cache test.
-    fn temp_cache_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "supply-chain-auditor-test-{}-{label}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test cache dir");
-        dir
-    }
-
     #[test]
     fn load_cached_revision_returns_none_when_uncached() {
-        let cache_root = temp_cache_dir("uncached");
-        let loaded = load_cached_revision(&cache_root, "yay").expect("load succeeds");
+        let cache_root = crate::config::tests::TestTempDir::new("aur-uncached");
+        let loaded = load_cached_revision(cache_root.path(), "yay").expect("load succeeds");
         assert_eq!(loaded, None);
-        let _ = fs::remove_dir_all(&cache_root);
     }
 
     #[test]
     fn save_and_load_cached_revision_round_trips_and_cleans_stale_install() {
-        let cache_root = temp_cache_dir("roundtrip");
+        let cache_root = crate::config::tests::TestTempDir::new("aur-roundtrip");
 
         let rev1 = CachedAurRevision {
             version: "1.0.0-1".to_string(),
@@ -1059,8 +1034,8 @@ install="$dynamic_var.install"
             },
         };
 
-        save_cached_revision(&cache_root, "demo", &rev1).expect("save rev1");
-        let loaded1 = load_cached_revision(&cache_root, "demo")
+        save_cached_revision(cache_root.path(), "demo", &rev1).expect("save rev1");
+        let loaded1 = load_cached_revision(cache_root.path(), "demo")
             .expect("load rev1")
             .expect("rev1 should exist");
         assert_eq!(loaded1, rev1);
@@ -1075,20 +1050,18 @@ install="$dynamic_var.install"
             },
         };
 
-        save_cached_revision(&cache_root, "demo", &rev2).expect("save rev2");
-        assert!(!cache_root.join("demo").join("demo.install").exists());
+        save_cached_revision(cache_root.path(), "demo", &rev2).expect("save rev2");
+        assert!(!cache_root.path().join("demo").join("demo.install").exists());
 
-        let loaded2 = load_cached_revision(&cache_root, "demo")
+        let loaded2 = load_cached_revision(cache_root.path(), "demo")
             .expect("load rev2")
             .expect("rev2 should exist");
         assert_eq!(loaded2, rev2);
-
-        let _ = fs::remove_dir_all(&cache_root);
     }
 
     #[test]
     fn save_cached_revision_preserves_existing_cache_on_invalid_install_name() {
-        let cache_root = temp_cache_dir("invalid-install");
+        let cache_root = crate::config::tests::TestTempDir::new("aur-invalid-install");
         let rev1 = CachedAurRevision {
             version: "1.0.0-1".to_string(),
             maintainer: Some("alice".to_string()),
@@ -1100,7 +1073,7 @@ install="$dynamic_var.install"
                 }),
             },
         };
-        save_cached_revision(&cache_root, "demo", &rev1).expect("save rev1");
+        save_cached_revision(cache_root.path(), "demo", &rev1).expect("save rev1");
 
         let bad_rev = CachedAurRevision {
             version: "1.1.0-1".to_string(),
@@ -1115,30 +1088,27 @@ install="$dynamic_var.install"
         };
 
         assert!(matches!(
-            save_cached_revision(&cache_root, "demo", &bad_rev),
+            save_cached_revision(cache_root.path(), "demo", &bad_rev),
             Err(AurError::Cache(_))
         ));
-        assert!(cache_root.join("demo").join("demo.install").exists());
+        assert!(cache_root.path().join("demo").join("demo.install").exists());
         assert_eq!(
-            load_cached_revision(&cache_root, "demo").expect("load intact rev1"),
+            load_cached_revision(cache_root.path(), "demo").expect("load intact rev1"),
             Some(rev1)
         );
-
-        let _ = fs::remove_dir_all(&cache_root);
     }
 
     #[test]
     fn cache_rejects_unsafe_package_base_segments() {
-        let cache_root = temp_cache_dir("unsafe");
+        let cache_root = crate::config::tests::TestTempDir::new("aur-unsafe");
         assert!(matches!(
-            load_cached_revision(&cache_root, "../escape"),
+            load_cached_revision(cache_root.path(), "../escape"),
             Err(AurError::Cache(_))
         ));
         assert!(matches!(
-            load_cached_revision(&cache_root, "."),
+            load_cached_revision(cache_root.path(), "."),
             Err(AurError::Cache(_))
         ));
-        let _ = fs::remove_dir_all(&cache_root);
     }
 
     #[test]

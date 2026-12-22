@@ -1,12 +1,11 @@
 //! JSON and Markdown audit report exporters and file writers.
 
 use std::fmt::Write;
-use std::fs;
 use std::path::Path;
 
 use thiserror::Error;
 
-use crate::model::{AnalyzerKind, AuditMode, AuditReport, Decision, RiskBand, Severity};
+use crate::model::{AuditReport, Severity};
 
 /// Errors returned while serializing or writing an exported report.
 #[derive(Debug, Error)]
@@ -18,58 +17,9 @@ pub enum ExportError {
     Io(#[from] std::io::Error),
 }
 
-/// Display label for an audit ecosystem mode.
-const fn mode_label(mode: AuditMode) -> &'static str {
-    match mode {
-        AuditMode::Cargo => "Cargo",
-        AuditMode::Aur => "AUR",
-    }
-}
-
-/// Uppercase label for a risk band.
-const fn risk_band_label(band: RiskBand) -> &'static str {
-    match band {
-        RiskBand::Clean => "CLEAN",
-        RiskBand::Low => "LOW",
-        RiskBand::Medium => "MEDIUM",
-        RiskBand::High => "HIGH",
-    }
-}
-
-/// Uppercase label for a package or report decision.
-const fn decision_label(decision: Decision) -> &'static str {
-    match decision {
-        Decision::Pending => "PENDING",
-        Decision::Approved => "APPROVED",
-        Decision::Quarantined => "QUARANTINED",
-        Decision::Aborted => "ABORTED",
-    }
-}
-
-/// Uppercase label for a finding severity.
-const fn severity_label(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Info => "INFO",
-        Severity::Warn => "WARN",
-        Severity::High => "HIGH",
-        Severity::Critical => "CRITICAL",
-    }
-}
-
-/// Uppercase tag for the analyzer that emitted a file or finding.
-const fn analyzer_label(analyzer: AnalyzerKind) -> &'static str {
-    match analyzer {
-        AnalyzerKind::SynAst => "SYN AST",
-        AnalyzerKind::TreeSitterBash => "TREE-SITTER-BASH",
-        AnalyzerKind::Regex => "REGEX",
-        AnalyzerKind::Metadata => "METADATA",
-    }
-}
-
 /// Serializes an AuditReport as pretty-printed JSON.
 pub fn export_report_json(report: &AuditReport) -> Result<String, ExportError> {
-    let json = serde_json::to_string_pretty(report)?;
-    Ok(json)
+    Ok(serde_json::to_string_pretty(report)?)
 }
 
 /// Renders an AuditReport as a deterministic Markdown log.
@@ -91,7 +41,7 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
     let mut out = String::with_capacity(512);
     let _ = writeln!(out, "# Supply-Chain Audit Report");
     let _ = writeln!(out);
-    let _ = writeln!(out, "- **Mode:** {}", mode_label(report.mode));
+    let _ = writeln!(out, "- **Mode:** {}", report.mode.label());
     let _ = writeln!(out, "- **Command:** `{}`", report.command);
     let _ = writeln!(
         out,
@@ -102,9 +52,9 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
         out,
         "- **Risk Score:** {}/100 ({})",
         report.risk_score,
-        risk_band_label(report.risk_band)
+        report.risk_band.label()
     );
-    let _ = writeln!(out, "- **Decision:** {}", decision_label(report.decision));
+    let _ = writeln!(out, "- **Decision:** {}", report.decision.label());
     let _ = writeln!(
         out,
         "- **Summary:** {} packages, {crit} critical, {high} high, {warn} warn, {info} info",
@@ -124,12 +74,7 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
         if let Some(old) = pkg.old_version.as_deref() {
             let _ = write!(out, "{old} -> ");
         }
-        let _ = writeln!(
-            out,
-            "{}) — {}",
-            pkg.new_version,
-            decision_label(pkg.decision)
-        );
+        let _ = writeln!(out, "{}) — {}", pkg.new_version, pkg.decision.label());
 
         if let Some(note) = pkg.status_note.as_deref() {
             let _ = writeln!(out, "- **Status:** {note}");
@@ -152,12 +97,7 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
 
         for file in &pkg.files {
             let count = file.finding_count();
-            let _ = write!(
-                out,
-                "- **{}** ({}",
-                file.path,
-                analyzer_label(file.analyzer)
-            );
+            let _ = write!(out, "- **{}** ({}", file.path, file.analyzer.header_tag());
             if file.is_new {
                 let _ = write!(out, ", NEW");
             }
@@ -173,7 +113,7 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
                     out,
                     "  - [{} {}]",
                     finding.rule_id,
-                    severity_label(finding.severity)
+                    finding.severity.badge()
                 );
                 if let Some(line) = finding.line {
                     let _ = write!(out, " (line {line})");
@@ -190,20 +130,19 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
 
 /// Writes exported report text to path, creating parent directories if needed.
 pub fn write_export_to_path(path: &Path, content: &str) -> Result<(), ExportError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    fs::write(path, content)?;
+    crate::config::write_file_atomic(path, content.as_bytes())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
-    use crate::model::{FileAudit, Finding, PackageAudit};
+    use crate::config::tests::TestTempDir;
+    use crate::model::{
+        AnalyzerKind, AuditMode, Decision, FileAudit, Finding, PackageAudit, RiskBand,
+    };
 
     // Builds a sample report with mixed severities, version transition, and dep path.
     fn sample_report() -> AuditReport {
@@ -320,17 +259,11 @@ mod tests {
 
     #[test]
     fn write_export_to_path_creates_parent_directories() {
-        let dir = std::env::temp_dir().join(format!(
-            "supply-chain-auditor-export-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("nested").join("audit.md");
+        let dir = TestTempDir::new("export-test");
+        let path = dir.path().join("nested").join("audit.md");
 
         write_export_to_path(&path, "# Report\n").expect("write creates nested dirs");
         let saved = fs::read_to_string(&path).expect("saved export reads back");
         assert_eq!(saved, "# Report\n");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

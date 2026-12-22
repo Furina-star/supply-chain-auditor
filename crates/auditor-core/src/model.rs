@@ -10,7 +10,17 @@ pub enum AuditMode {
     Aur,
 }
 
-/// Severity level for an individual finding.
+impl AuditMode {
+    /// Display label for this ecosystem mode.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cargo => "Cargo",
+            Self::Aur => "AUR",
+        }
+    }
+}
+
+/// Severity level assigned to an individual static analysis finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -101,7 +111,19 @@ pub enum Decision {
     Quarantined,
 }
 
-/// Single static analysis finding tied to a rule and optional source line.
+impl Decision {
+    /// Uppercase display label for this gatekeeper decision.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "PENDING",
+            Self::Approved => "APPROVED",
+            Self::Quarantined => "QUARANTINED",
+            Self::Aborted => "ABORTED",
+        }
+    }
+}
+
+/// Single static analysis finding anchored to a rule and optional source line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub rule_id: String,

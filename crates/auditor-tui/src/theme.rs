@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use directories::ProjectDirs;
 use ratatui::style::Color;
 use serde::Deserialize;
 
@@ -173,8 +172,7 @@ struct ThemeFile {
 
 /// Standard XDG path to theme.toml, if the config directory can be resolved.
 pub fn default_theme_path() -> Option<PathBuf> {
-    ProjectDirs::from("", "", "supply-chain-auditor")
-        .map(|dirs| dirs.config_dir().join("theme.toml"))
+    auditor_core::config::default_config_dir().map(|dir| dir.join("theme.toml"))
 }
 
 /// Overwrites target only when hex parses as a valid #RRGGBB color.

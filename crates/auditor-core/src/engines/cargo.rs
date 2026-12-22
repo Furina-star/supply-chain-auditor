@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::config::{ConfigError, CustomRule, load_rules};
+use crate::config::{ConfigError, CustomRule};
 use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
 use crate::model::{
     AnalyzerKind, AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, RiskBand,
@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::rules::CustomRuleRunner;
 use crate::rules::cargo_ast::{CargoTargetKind, analyze_rust_source};
-use crate::scoring::apply_report_score;
+use crate::scoring::{apply_report_score, sort_packages_by_risk};
 use cargo_metadata::{Metadata, MetadataCommand, Package, PackageId, TargetKind};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -607,11 +607,8 @@ fn read_git_head_lockfile(workspace_root: &Path) -> Option<String> {
 pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAuditError> {
     let manifest_path = resolve_manifest_path(&options.manifest_path);
 
-    // Compile custom rules before running `cargo fetch` so invalid rules.toml fails fast.
-    let custom_rules = match options.custom_rules.as_deref() {
-        Some(rules) => CustomRuleRunner::compile(rules)?,
-        None => CustomRuleRunner::compile(&load_rules()?)?,
-    };
+    // Compile custom rules before running `cargo fetch` so invalid `rules.toml` fails fast.
+    let custom_rules = CustomRuleRunner::compile_or_load(options.custom_rules.as_deref())?;
 
     if options.run_fetch {
         run_cargo_fetch(&manifest_path)?;
@@ -698,14 +695,7 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
         ));
     }
 
-    // Sort highest severity first, then finding count descending, then alphabetically by name.
-    packages.sort_by(|left, right| {
-        right
-            .max_severity()
-            .cmp(&left.max_severity())
-            .then_with(|| right.finding_count().cmp(&left.finding_count()))
-            .then_with(|| left.name.cmp(&right.name))
-    });
+    sort_packages_by_risk(&mut packages);
 
     let command = if options.dry_run {
         "audit cargo --dry-run".to_string()

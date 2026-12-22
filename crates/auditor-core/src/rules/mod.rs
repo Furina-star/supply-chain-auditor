@@ -78,7 +78,17 @@ impl CustomRuleRunner {
         Ok(Self { rules: compiled })
     }
 
-    /// Number of compiled rules stored in this runner.
+    /// Compiles override_rules when provided, otherwise loads and compiles rules.toml.
+    pub(crate) fn compile_or_load(
+        override_rules: Option<&[CustomRule]>,
+    ) -> Result<Self, ConfigError> {
+        match override_rules {
+            Some(rules) => Self::compile(rules),
+            None => Self::compile(&crate::config::load_rules()?),
+        }
+    }
+
+    /// Returns the number of compiled rules stored in this runner.
     pub fn len(&self) -> usize {
         self.rules.len()
     }

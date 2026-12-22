@@ -115,10 +115,8 @@ dependencies = [
  "auditor-core",
  "clap",
  "crossterm",
- "directories",
  "ratatui",
  "serde",
- "serde_json",
  "tokio",
  "toml",
 ]

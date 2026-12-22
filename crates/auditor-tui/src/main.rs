@@ -14,8 +14,8 @@ use anyhow::{Context, Result, anyhow};
 use auditor_core::config::{QuarantineList, default_quarantine_path, load_quarantine};
 use auditor_core::engines::aur::{AurAuditOptions, audit_aur, ensure_arch_environment};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
+use auditor_core::export::export_report_json;
 use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
-use auditor_core::scoring::apply_report_score;
 use clap::{CommandFactory, Parser};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -59,9 +59,9 @@ async fn run(args: &Cli) -> Result<ExitCode> {
         } else if mode == AuditMode::Cargo {
             run_cargo_audit_async(args.cargo_options()).await?
         } else {
-            run_aur_audit_async(args.aur_options()).await?
+            audit_aur(&args.aur_options()).await?
         };
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", export_report_json(&report)?);
         report
     } else {
         let (initial_report, background_job) = if args.demo.is_some() {
@@ -90,7 +90,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
 
 /// Builds a placeholder report while a background scan runs or for stubbed modes.
 fn empty_report(mode: AuditMode, command: String, dry_run: bool) -> AuditReport {
-    let mut empty = AuditReport {
+    AuditReport {
         mode,
         command,
         dry_run,
@@ -98,9 +98,7 @@ fn empty_report(mode: AuditMode, command: String, dry_run: bool) -> AuditReport 
         risk_band: RiskBand::Clean,
         decision: Decision::Pending,
         packages: Vec::new(),
-    };
-    apply_report_score(&mut empty);
-    empty
+    }
 }
 
 /// Runs the blocking Cargo audit engine on Tokio's blocking pool.
@@ -120,12 +118,7 @@ fn exit_code_for_report(report: &AuditReport) -> ExitCode {
     }
 }
 
-/// Runs the async AUR audit and maps errors for CLI reporting.
-async fn run_aur_audit_async(options: AurAuditOptions) -> Result<AuditReport> {
-    audit_aur(&options).await.map_err(Into::into)
-}
-
-/// Live audit job run asynchronously while the TUI stays responsive.
+/// Background live audit job executed asynchronously while the TUI stays responsive.
 enum BackgroundAudit {
     Cargo(CargoAuditOptions),
     Aur(AurAuditOptions),
@@ -144,7 +137,7 @@ impl BackgroundAudit {
     async fn execute(self) -> Result<AuditReport> {
         match self {
             Self::Cargo(options) => run_cargo_audit_async(options).await,
-            Self::Aur(options) => run_aur_audit_async(options).await,
+            Self::Aur(options) => audit_aur(&options).await.map_err(Into::into),
         }
     }
 }

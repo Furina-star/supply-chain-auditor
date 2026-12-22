@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use auditor_core::config::{QuarantineList, save_quarantine_to_path};
+use auditor_core::diff::findings_for_line;
 use auditor_core::model::{
     AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity,
 };
@@ -725,49 +726,47 @@ impl AppState {
         let was_quarantined = self.report.packages[pkg_idx].decision == Decision::Quarantined
             || self.quarantine.is_quarantined(mode, &pkg_name);
 
-        if was_quarantined {
-            let removed = self.quarantine.remove(mode, &pkg_name);
-            if let Some(path) = self.quarantine_path.as_deref()
-                && let Err(err) = save_quarantine_to_path(path, &self.quarantine)
-            {
-                if removed {
+        let changed = if was_quarantined {
+            self.quarantine.remove(mode, &pkg_name)
+        } else {
+            self.quarantine.add(mode, &pkg_name)
+        };
+
+        if let Some(path) = self.quarantine_path.as_deref()
+            && let Err(err) = save_quarantine_to_path(path, &self.quarantine)
+        {
+            if changed {
+                if was_quarantined {
                     self.quarantine.add(mode, &pkg_name);
+                } else {
+                    self.quarantine.remove(mode, &pkg_name);
                 }
-                self.set_status(
-                    StatusKind::Error,
-                    format!("Failed to save quarantine.toml: {err}"),
-                );
-                return;
             }
-            self.report.packages[pkg_idx].decision = Decision::Pending;
-            let msg = if self.quarantine_path.is_some() {
+            self.set_status(
+                StatusKind::Error,
+                format!("Failed to save quarantine.toml: {err}"),
+            );
+            return;
+        }
+
+        let persisted = self.quarantine_path.is_some();
+        let (decision, kind, msg) = if was_quarantined {
+            let msg = if persisted {
                 format!("Unquarantined {pkg_name} (updated quarantine.toml)")
             } else {
                 format!("Unquarantined {pkg_name}")
             };
-            self.set_status(StatusKind::Info, msg);
+            (Decision::Pending, StatusKind::Info, msg)
         } else {
-            let added = self.quarantine.add(mode, &pkg_name);
-            if let Some(path) = self.quarantine_path.as_deref()
-                && let Err(err) = save_quarantine_to_path(path, &self.quarantine)
-            {
-                if added {
-                    self.quarantine.remove(mode, &pkg_name);
-                }
-                self.set_status(
-                    StatusKind::Error,
-                    format!("Failed to save quarantine.toml: {err}"),
-                );
-                return;
-            }
-            self.report.packages[pkg_idx].decision = Decision::Quarantined;
-            let msg = if self.quarantine_path.is_some() {
+            let msg = if persisted {
                 format!("Quarantined {pkg_name} (saved to quarantine.toml)")
             } else {
                 format!("Quarantined {pkg_name}")
             };
-            self.set_status(StatusKind::Warn, msg);
-        }
+            (Decision::Quarantined, StatusKind::Warn, msg)
+        };
+        self.report.packages[pkg_idx].decision = decision;
+        self.set_status(kind, msg);
     }
 
     /// Aborts the session and signals the event loop to exit blocked.
@@ -841,16 +840,14 @@ pub fn finding_markers(file: &FileAudit) -> Vec<FindingMarker> {
             let code_row = row;
             row = row.saturating_add(1);
 
-            if let Some(new_line) = line.new_line {
-                for finding in file.findings.iter().filter(|f| f.line == Some(new_line)) {
-                    markers.push(FindingMarker {
-                        row: code_row,
-                        severity: finding.severity,
-                        finding_idx,
-                    });
-                    finding_idx += 1;
-                    row = row.saturating_add(CALLOUT_ROWS);
-                }
+            for finding in findings_for_line(&file.findings, line.new_line) {
+                markers.push(FindingMarker {
+                    row: code_row,
+                    severity: finding.severity,
+                    finding_idx,
+                });
+                finding_idx += 1;
+                row = row.saturating_add(CALLOUT_ROWS);
             }
         }
     }
@@ -904,16 +901,10 @@ pub fn total_diff_rows(file: &FileAudit) -> u16 {
 
         for line in &hunk.lines {
             row = row.saturating_add(1);
-            if let Some(new_line) = line.new_line {
-                let hits = file
-                    .findings
-                    .iter()
-                    .filter(|f| f.line == Some(new_line))
-                    .count();
-                row = row.saturating_add(
-                    CALLOUT_ROWS.saturating_mul(u16::try_from(hits).unwrap_or(u16::MAX)),
-                );
-            }
+            let hits = findings_for_line(&file.findings, line.new_line).count();
+            row = row.saturating_add(
+                CALLOUT_ROWS.saturating_mul(u16::try_from(hits).unwrap_or(u16::MAX)),
+            );
         }
     }
 
@@ -922,8 +913,38 @@ pub fn total_diff_rows(file: &FileAudit) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use crate::demo;
+
+    // RAII temp dir that cleans itself up on drop, even if a test panics.
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "supply-chain-auditor-tui-test-{}-{seq}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1483,15 +1504,10 @@ mod tests {
 
     #[test]
     fn quarantine_toggle_persists_to_disk_and_blocks_approve() {
-        use std::fs;
-
         use auditor_core::config::load_quarantine_from_path;
 
-        let path = std::env::temp_dir().join(format!(
-            "supply-chain-auditor-app-q-toggle-{}.toml",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&path);
+        let dir = TestTempDir::new("app-q-toggle");
+        let path = dir.path().join("quarantine.toml");
 
         let mut state = AppState::new(demo::build_report(
             AuditMode::Cargo,
@@ -1532,8 +1548,6 @@ mod tests {
         assert_eq!(state.status_kind, StatusKind::Info);
         let updated = load_quarantine_from_path(&path).expect("quarantine.toml updated");
         assert!(!updated.is_quarantined(AuditMode::Cargo, "macro-magic"));
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -1567,13 +1581,9 @@ mod tests {
 
     #[test]
     fn quarantine_save_failure_rolls_back_in_memory_state() {
-        use std::fs;
-
-        // Pointing at an existing directory forces fs::write to fail cross-platform.
-        let dir_as_file = std::env::temp_dir().join(format!(
-            "supply-chain-auditor-app-q-err-{}",
-            std::process::id()
-        ));
+        // Pointing at an existing directory forces atomic rename to fail cross-platform.
+        let dir = TestTempDir::new("app-q-err");
+        let dir_as_file = dir.path().join("blocking");
         fs::create_dir_all(&dir_as_file).expect("create blocking directory");
 
         let mut state = AppState::new(demo::build_report(
@@ -1581,7 +1591,7 @@ mod tests {
             "--demo cargo".to_string(),
             true,
         ))
-        .with_quarantine(QuarantineList::default(), Some(dir_as_file.clone()));
+        .with_quarantine(QuarantineList::default(), Some(dir_as_file));
 
         state.selected_row = 3;
         state.handle_key(key(KeyCode::Char('Q')));
@@ -1595,8 +1605,6 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("Failed to save quarantine.toml"))
         );
-
-        let _ = fs::remove_dir_all(&dir_as_file);
     }
 
     #[test]

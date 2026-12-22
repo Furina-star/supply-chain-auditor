@@ -1,6 +1,6 @@
 //! Risk scoring engine that folds findings into a 0-100 score and gate band.
 
-use crate::model::{AuditReport, Finding, RiskBand, Severity};
+use crate::model::{AuditReport, Finding, PackageAudit, RiskBand, Severity};
 
 pub const MAX_RISK_SCORE: u8 = 100;
 
@@ -44,6 +44,17 @@ where
     I: IntoIterator<Item = &'a Finding>,
 {
     !findings.into_iter().any(Finding::blocks_auto_approve)
+}
+
+/// Sorts packages by max severity desc, finding count desc, then name.
+pub fn sort_packages_by_risk(packages: &mut [PackageAudit]) {
+    packages.sort_by(|left, right| {
+        right
+            .max_severity()
+            .cmp(&left.max_severity())
+            .then_with(|| right.finding_count().cmp(&left.finding_count()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
 }
 
 /// Recomputes and writes the aggregate score and band back onto the report.

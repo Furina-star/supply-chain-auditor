@@ -1,5 +1,6 @@
 //! Right pane rendering unified diff hunks with inline 3-row AST callout cards.
 
+use auditor_core::diff::findings_for_line;
 use auditor_core::model::{AuditMode, DiffLine, DiffLineKind, FileAudit, Finding, Severity};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -316,21 +317,15 @@ fn build_diff_lines<'a>(
         );
 
         for line in &hunk.lines {
-            let line_severity = line.new_line.and_then(|new_line| {
-                file.findings
-                    .iter()
-                    .filter(|f| f.line == Some(new_line))
-                    .map(|f| f.severity)
-                    .max()
-            });
+            let line_severity = findings_for_line(&file.findings, line.new_line)
+                .map(|f| f.severity)
+                .max();
             out.push(render_diff_line(line, line_severity, theme));
 
-            if let Some(new_line) = line.new_line {
-                for finding in file.findings.iter().filter(|f| f.line == Some(new_line)) {
-                    let is_selected = selected_finding == Some(finding_cursor);
-                    push_callout_lines(&mut out, finding, is_selected, width, theme);
-                    finding_cursor += 1;
-                }
+            for finding in findings_for_line(&file.findings, line.new_line) {
+                let is_selected = selected_finding == Some(finding_cursor);
+                push_callout_lines(&mut out, finding, is_selected, width, theme);
+                finding_cursor += 1;
             }
         }
     }

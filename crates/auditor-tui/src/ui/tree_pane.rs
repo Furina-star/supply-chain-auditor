@@ -245,11 +245,7 @@ fn severity_tag(severity: Option<Severity>, theme: &Theme) -> (&'static str, Col
 
 /// Maps a file's max severity to its semantic color.
 fn severity_color(severity: Option<Severity>, theme: &Theme) -> Color {
-    match severity {
-        Some(Severity::Critical) => theme.crit,
-        Some(Severity::High | Severity::Warn) => theme.warn,
-        Some(Severity::Info) | None => theme.clean,
-    }
+    severity_tag(severity, theme).1
 }
 
 /// Joins left spans and one right-aligned span padded to width.

@@ -1,13 +1,12 @@
 //! User configuration types and XDG config.toml loader.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -28,7 +27,8 @@ const QUARANTINE_FILE_NAME: &str = "quarantine.toml";
 /// Errors returned while reading or parsing config.toml, rules.toml, or quarantine.toml.
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("Failed to read config file: {0}")]
+    /// Filesystem failure while reading or writing a configuration or state file.
+    #[error("Config/state I/O error: {0}")]
     Io(#[from] std::io::Error),
 
     #[error("Failed to parse config.toml: {0}")]
@@ -188,22 +188,26 @@ pub fn default_config_path() -> Option<PathBuf> {
     Some(default_config_dir()?.join(CONFIG_FILE_NAME))
 }
 
+/// Reads a UTF-8 file if present, returning Ok(None) on NotFound.
+fn read_optional_to_string(path: &Path) -> Result<Option<String>, ConfigError> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(ConfigError::Io(err)),
+    }
+}
+
 /// Parses raw config.toml text into an AppConfig, defaulting omitted fields.
 pub fn parse_config(raw: &str) -> Result<AppConfig, ConfigError> {
-    let config = toml::from_str(raw)?;
-    Ok(config)
+    Ok(toml::from_str(raw)?)
 }
 
 /// Loads config.toml from path, returning defaults when the file is missing.
 pub fn load_config_from_path(path: &Path) -> Result<AppConfig, ConfigError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        // A missing config file simply means the user has not customized settings yet.
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(AppConfig::default()),
-        Err(err) => return Err(ConfigError::Io(err)),
-    };
-
-    parse_config(&raw)
+    match read_optional_to_string(path)? {
+        Some(raw) => parse_config(&raw),
+        None => Ok(AppConfig::default()),
+    }
 }
 
 /// Loads config.toml from the default XDG path, falling back to defaults when absent.
@@ -221,44 +225,8 @@ pub fn default_rules_path() -> Option<PathBuf> {
 
 /// Validates that every custom rule has unique non-empty metadata and a compilable regex.
 pub fn validate_rules(rules: &[CustomRule]) -> Result<(), ConfigError> {
-    // Borrow trimmed IDs directly from 'rules' so duplicate detection avoids heap copies.
-    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(rules.len());
-
-    for rule in rules {
-        let trimmed_id = rule.id.trim();
-        if trimmed_id.is_empty() {
-            return Err(ConfigError::InvalidRule {
-                rule_id: "<empty>".to_string(),
-                reason: "rule id cannot be empty".to_string(),
-            });
-        }
-        if !seen_ids.insert(trimmed_id) {
-            return Err(ConfigError::InvalidRule {
-                rule_id: trimmed_id.to_string(),
-                reason: "duplicate rule id".to_string(),
-            });
-        }
-        if rule.message.trim().is_empty() {
-            return Err(ConfigError::InvalidRule {
-                rule_id: trimmed_id.to_string(),
-                reason: "rule message cannot be empty".to_string(),
-            });
-        }
-        if rule.pattern.trim().is_empty() {
-            return Err(ConfigError::InvalidRule {
-                rule_id: trimmed_id.to_string(),
-                reason: "regex pattern cannot be empty".to_string(),
-            });
-        }
-        if let Err(err) = Regex::new(&rule.pattern) {
-            return Err(ConfigError::InvalidRule {
-                rule_id: trimmed_id.to_string(),
-                reason: format!("invalid regex pattern: {err}"),
-            });
-        }
-    }
-
-    Ok(())
+    // Reuse the runner's compiler so validation rules stay defined in one place.
+    crate::rules::CustomRuleRunner::compile(rules).map(|_| ())
 }
 
 /// Parses and validates raw rules.toml text into custom rules.
@@ -270,14 +238,10 @@ pub fn parse_rules(raw: &str) -> Result<Vec<CustomRule>, ConfigError> {
 
 /// Loads and validates rules.toml from path, returning empty when missing.
 pub fn load_rules_from_path(path: &Path) -> Result<Vec<CustomRule>, ConfigError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        // A missing rules file means no custom rules have been defined yet.
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(ConfigError::Io(err)),
-    };
-
-    parse_rules(&raw)
+    match read_optional_to_string(path)? {
+        Some(raw) => parse_rules(&raw),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Loads and validates rules.toml from the default XDG path, returning empty when absent.
@@ -301,20 +265,15 @@ pub fn default_quarantine_path() -> Option<PathBuf> {
 
 /// Parses raw quarantine.toml text into a QuarantineList, defaulting omitted sections.
 pub fn parse_quarantine(raw: &str) -> Result<QuarantineList, ConfigError> {
-    let list = toml::from_str(raw).map_err(ConfigError::QuarantineParse)?;
-    Ok(list)
+    toml::from_str(raw).map_err(ConfigError::QuarantineParse)
 }
 
 /// Loads quarantine.toml from path, returning an empty list if missing.
 pub fn load_quarantine_from_path(path: &Path) -> Result<QuarantineList, ConfigError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        // A missing file simply means no packages have been quarantined yet.
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(QuarantineList::default()),
-        Err(err) => return Err(ConfigError::Io(err)),
-    };
-
-    parse_quarantine(&raw)
+    match read_optional_to_string(path)? {
+        Some(raw) => parse_quarantine(&raw),
+        None => Ok(QuarantineList::default()),
+    }
 }
 
 /// Loads quarantine.toml from the default XDG data path, returning empty when absent.
@@ -382,15 +341,34 @@ pub fn save_quarantine(list: &QuarantineList) -> Result<(), ConfigError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    // Creates a unique temp file path for a config loader test.
-    fn temp_config_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "supply-chain-auditor-config-test-{}-{label}.toml",
-            std::process::id()
-        ))
+    // RAII temp dir that cleans itself up on drop, even if a test panics.
+    pub(crate) struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        pub(crate) fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "supply-chain-auditor-test-{}-{seq}-{label}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -416,8 +394,8 @@ mod tests {
 
     #[test]
     fn load_config_from_path_handles_missing_and_existing_files() {
-        let path = temp_config_path("roundtrip");
-        let _ = fs::remove_file(&path);
+        let dir = TestTempDir::new("config-roundtrip");
+        let path = dir.path().join("config.toml");
 
         let missing = load_config_from_path(&path).expect("missing file falls back to defaults");
         assert_eq!(missing, AppConfig::default());
@@ -426,8 +404,6 @@ mod tests {
         let loaded = load_config_from_path(&path).expect("existing file loads");
         assert_eq!(loaded.theme, ThemeSetting::Matugen);
         assert_eq!(loaded.aur_helper, AurHelper::Yay);
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -553,8 +529,8 @@ message = "bad mode"
 
     #[test]
     fn load_rules_from_path_handles_missing_and_existing_files() {
-        let path = temp_config_path("rules-roundtrip");
-        let _ = fs::remove_file(&path);
+        let dir = TestTempDir::new("rules-roundtrip");
+        let path = dir.path().join("rules.toml");
 
         let missing = load_rules_from_path(&path).expect("missing rules file returns empty");
         assert!(missing.is_empty());
@@ -573,8 +549,6 @@ message = "Unsafe transmute detected"
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "R-USER03");
         assert_eq!(loaded[0].mode, RuleMode::Cargo);
-
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -617,12 +591,8 @@ message = "Unsafe transmute detected"
 
     #[test]
     fn load_and_save_quarantine_from_path_creates_parent_and_round_trips() {
-        let dir = std::env::temp_dir().join(format!(
-            "supply-chain-auditor-quarantine-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let path = dir.join("nested").join("quarantine.toml");
+        let dir = TestTempDir::new("quarantine-test");
+        let path = dir.path().join("nested").join("quarantine.toml");
 
         let missing = load_quarantine_from_path(&path).expect("missing file returns empty list");
         assert!(missing.is_empty());
@@ -634,19 +604,12 @@ message = "Unsafe transmute detected"
         save_quarantine_to_path(&path, &list).expect("save creates parent dir and writes file");
         let loaded = load_quarantine_from_path(&path).expect("saved file loads back");
         assert_eq!(loaded, list);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn save_quarantine_to_path_overwrites_atomically_without_leaving_temp_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "supply-chain-auditor-atomic-q-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("quarantine.toml");
+        let dir = TestTempDir::new("atomic-q-test");
+        let path = dir.path().join("quarantine.toml");
 
         let mut list1 = QuarantineList::default();
         list1.add(AuditMode::Cargo, "first-crate");
@@ -657,19 +620,17 @@ message = "Unsafe transmute detected"
         save_quarantine_to_path(&path, &list2).expect("overwrite atomic save succeeds");
         assert_eq!(load_quarantine_from_path(&path).unwrap(), list2);
 
-        let blocking_dir = dir.join("blocking");
+        let blocking_dir = dir.path().join("blocking");
         fs::create_dir_all(&blocking_dir).expect("create blocking dir");
         assert!(matches!(
             save_quarantine_to_path(&blocking_dir, &list2),
             Err(ConfigError::Io(_))
         ));
 
-        let leftover_tmp = fs::read_dir(&dir)
+        let leftover_tmp = fs::read_dir(dir.path())
             .expect("read temp dir")
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
         assert!(!leftover_tmp, "unexpected leftover temp file");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
