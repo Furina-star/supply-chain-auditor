@@ -106,6 +106,8 @@ pub struct AppState {
     quarantine_path: Option<PathBuf>,
     // Directory where e writes timestamped .json and .md audit logs.
     export_dir: Option<PathBuf>,
+    pub search_active: bool,
+    pub search_query: String,
     pub active_modal: Option<ActiveModal>,
     pub should_quit: bool,
 }
@@ -134,6 +136,8 @@ impl AppState {
             quarantine: QuarantineList::default(),
             quarantine_path: None,
             export_dir: None,
+            search_active: false,
+            search_query: String::new(),
             active_modal: None,
             should_quit: false,
         }
@@ -199,6 +203,8 @@ impl AppState {
         self.selected_finding = None;
         self.dragging_scrollbar = false;
         self.last_tree_scroll = None;
+        self.search_active = false;
+        self.search_query.clear();
 
         let quarantined_count = self.sync_quarantined_decisions();
         let unit = match self.report.mode {
@@ -215,11 +221,37 @@ impl AppState {
         self.set_status(StatusKind::Info, message);
     }
 
-    /// Ordered list of currently visible package and file rows.
+    /// Returns `true` when a non-blank package filter query is currently active.
+    pub fn has_active_filter(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    /// Returns the number of packages matching the current search filter.
+    pub fn matching_package_count(&self) -> usize {
+        let needle = self.search_query.trim();
+        if needle.is_empty() {
+            return self.report.packages.len();
+        }
+        let needle_lower = needle.to_lowercase();
+        self.report
+            .packages
+            .iter()
+            .filter(|pkg| package_matches_query(pkg, &needle_lower))
+            .count()
+    }
+
+    /// Builds the ordered list of currently visible package and child file rows.
     pub fn visible_rows(&self) -> Vec<TreeRow> {
+        let needle = self.search_query.trim();
+        let needle_lower = (!needle.is_empty()).then(|| needle.to_lowercase());
         let mut rows = Vec::with_capacity(self.report.packages.len() * 2);
 
         for (pkg_idx, pkg) in self.report.packages.iter().enumerate() {
+            if let Some(query) = needle_lower.as_deref()
+                && !package_matches_query(pkg, query)
+            {
+                continue;
+            }
             rows.push(TreeRow::Package { pkg_idx });
             if self.expanded.get(pkg_idx).copied().unwrap_or(false) {
                 for file_idx in 0..pkg.files.len() {
@@ -273,6 +305,10 @@ impl AppState {
             self.handle_modal_key(modal, key);
             return;
         }
+        if self.search_active {
+            self.handle_search_key(key);
+            return;
+        }
         if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.page_down();
             return;
@@ -283,7 +319,14 @@ impl AppState {
         }
 
         match key.code {
-            KeyCode::Char('x') | KeyCode::Esc => self.abort(),
+            KeyCode::Char('x') => self.abort(),
+            KeyCode::Esc => {
+                if self.has_active_filter() {
+                    self.clear_search();
+                } else {
+                    self.abort();
+                }
+            }
             KeyCode::Tab => self.toggle_pane(),
             KeyCode::Char('j') | KeyCode::Down => self.move_down(),
             KeyCode::Char('k') | KeyCode::Up => self.move_up(),
@@ -298,6 +341,7 @@ impl AppState {
             }
             KeyCode::Char('n') => self.jump_finding(true),
             KeyCode::Char('N') => self.jump_finding(false),
+            KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('a') => self.approve_selected(),
             KeyCode::Char('Q') => self.quarantine_selected(),
             KeyCode::Char('e') => self.export_report(),
@@ -334,6 +378,76 @@ impl AppState {
     /// Dismisses any currently open modal overlay.
     pub fn close_modal(&mut self) {
         self.active_modal = None;
+    }
+
+    /// Enters inline search mode and focuses the tree pane for live package filtering.
+    pub fn start_search(&mut self) {
+        self.clear_status();
+        self.dragging_scrollbar = false;
+        self.active_pane = ActivePane::Tree;
+        self.search_active = true;
+    }
+
+    /// Exits search text entry while keeping the current filter applied to the tree pane.
+    pub fn confirm_search(&mut self) {
+        self.search_active = false;
+    }
+
+    /// Exits search mode, clears the active query, and restores valid tree selection.
+    pub fn clear_search(&mut self) {
+        let prev_file = self.active_file_indices();
+        self.search_active = false;
+        self.search_query.clear();
+        self.sync_selection_after_filter(prev_file);
+    }
+
+    /// Handles text editing and confirmation keys while the inline `/` search bar is active.
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let prev_file = self.active_file_indices();
+            self.search_query.clear();
+            self.sync_selection_after_filter(prev_file);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Esc => self.clear_search(),
+            KeyCode::Enter => self.confirm_search(),
+            KeyCode::Backspace => {
+                let prev_file = self.active_file_indices();
+                self.search_query.pop();
+                self.sync_selection_after_filter(prev_file);
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let prev_file = self.active_file_indices();
+                self.search_query.push(ch);
+                self.sync_selection_after_filter(prev_file);
+            }
+            _ => {}
+        }
+    }
+
+    /// Clamps tree selection and resets the diff view if the active file changed after filtering.
+    fn sync_selection_after_filter(&mut self, prev_file: Option<(usize, usize)>) {
+        let row_count = self.visible_rows().len();
+        if row_count == 0 {
+            self.selected_row = 0;
+            self.tree_state.select(None);
+            self.reset_diff_view();
+            return;
+        }
+
+        if self.selected_row >= row_count {
+            self.selected_row = 0;
+        }
+        self.tree_state.select(Some(self.selected_row));
+        if self.active_file_indices() != prev_file {
+            self.reset_diff_view();
+        }
     }
 
     /// Dispatches a mouse event using the current monotonic timestamp.
@@ -1046,6 +1160,39 @@ fn format_utc_timestamp(time: SystemTime) -> String {
     let year = if month <= 2 { y + 1 } else { y };
 
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Returns `true` when `haystack` contains `needle_lower` case-insensitively.
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    // Fast ASCII byte-window scan avoids allocating lowercased copies for package and file names.
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        return n.is_empty()
+            || h.windows(n.len())
+                .any(|window| window.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Returns `true` when `pkg` matches a pre-lowercased search query by name, note, file, or rule ID.
+fn package_matches_query(pkg: &PackageAudit, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+
+    contains_ignore_case(&pkg.name, needle_lower)
+        || pkg
+            .status_note
+            .as_deref()
+            .is_some_and(|note| contains_ignore_case(note, needle_lower))
+        || pkg
+            .files
+            .iter()
+            .any(|file| contains_ignore_case(&file.path, needle_lower))
+        || pkg
+            .all_findings()
+            .any(|finding| contains_ignore_case(&finding.rule_id, needle_lower))
 }
 
 #[cfg(test)]
@@ -1898,6 +2045,94 @@ mod tests {
 
         state.handle_key(key(KeyCode::Char('?')));
         state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(state.should_quit);
+        assert_eq!(state.report.decision, Decision::Aborted);
+    }
+
+    #[test]
+    fn search_mode_filters_by_name_and_rule_id_and_supports_editing() {
+        let mut state = cargo_state();
+        state.active_pane = ActivePane::Diff;
+
+        // Pressing `/` enters search mode and switches focus to the tree pane.
+        state.handle_key(key(KeyCode::Char('/')));
+        assert!(state.search_active);
+        assert_eq!(state.active_pane, ActivePane::Tree);
+
+        // Type "macro" -> filters down to `macro-magic` and resets selection/diff state.
+        for ch in "macro".chars() {
+            state.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.search_query, "macro");
+        assert_eq!(state.matching_package_count(), 1);
+        assert_eq!(
+            state.active_package().map(|pkg| pkg.name.as_str()),
+            Some("macro-magic")
+        );
+
+        // `Enter` confirms the filter so normal actions run against the filtered package.
+        state.handle_key(key(KeyCode::Enter));
+        assert!(!state.search_active);
+        assert!(state.has_active_filter());
+
+        state.handle_key(key(KeyCode::Char('a')));
+        assert_eq!(state.report.packages[1].decision, Decision::Approved);
+
+        // Re-open search, clear with Ctrl+U, and match by rule ID case-insensitively.
+        state.handle_key(key(KeyCode::Char('/')));
+        state.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(state.matching_package_count(), 5);
+
+        for ch in "r-rs02".chars() {
+            state.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.matching_package_count(), 1);
+        assert_eq!(
+            state.active_package().map(|pkg| pkg.name.as_str()),
+            Some("fast-serde-ext")
+        );
+
+        // `Backspace` edits the query; `Esc` while typing clears and exits without aborting.
+        state.handle_key(key(KeyCode::Backspace));
+        assert_eq!(state.search_query, "r-rs0");
+        state.handle_key(key(KeyCode::Esc));
+        assert!(!state.search_active);
+        assert!(!state.has_active_filter());
+        assert!(!state.should_quit);
+        assert_eq!(state.matching_package_count(), 5);
+    }
+
+    #[test]
+    fn search_empty_matches_and_esc_clears_confirmed_filter_before_aborting() {
+        let mut state = cargo_state();
+
+        state.handle_key(key(KeyCode::Char('/')));
+        for ch in "zzz-missing".chars() {
+            state.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.matching_package_count(), 0);
+        assert!(state.visible_rows().is_empty());
+        assert_eq!(state.active_file(), None);
+
+        // Confirm empty filter and ensure navigation/actions stay panic-free.
+        state.handle_key(key(KeyCode::Enter));
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('a'),
+            KeyCode::Char('Q'),
+        ] {
+            state.handle_key(key(code));
+        }
+        assert!(!state.should_quit);
+
+        // First `Esc` clears the active filter; second `Esc` aborts the session.
+        state.handle_key(key(KeyCode::Esc));
+        assert!(!state.has_active_filter());
+        assert!(!state.should_quit);
+        assert_eq!(state.matching_package_count(), 5);
+
+        state.handle_key(key(KeyCode::Esc));
         assert!(state.should_quit);
         assert_eq!(state.report.decision, Decision::Aborted);
     }

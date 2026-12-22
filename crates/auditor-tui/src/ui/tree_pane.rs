@@ -21,6 +21,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) 
         AuditMode::Aur => "FLAGGED PACKAGES",
     };
 
+    let total_pkgs = app.report.packages.len();
+    let count_label = if app.has_active_filter() {
+        format!("{}/{total_pkgs}", app.matching_package_count())
+    } else {
+        total_pkgs.to_string()
+    };
+
     let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -28,7 +35,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) 
         .style(Style::default().bg(theme.bg))
         .title_top(
             Line::from(Span::styled(
-                format!(" {title_label} ({}) ", app.report.packages.len()),
+                format!(" {title_label} ({count_label}) "),
                 Style::default()
                     .fg(if focused {
                         theme.accent
@@ -56,9 +63,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) 
 
     let rows = app.visible_rows();
     if rows.is_empty() {
+        let empty_text = if app.has_active_filter() {
+            format!(
+                " No packages match \"{}\".",
+                sanitize_terminal_text(app.search_query.trim())
+            )
+        } else {
+            " No packages to audit.".to_string()
+        };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                " No packages to audit.",
+                empty_text,
                 Style::default().fg(theme.fg_muted),
             ))),
             inner,
@@ -355,5 +370,32 @@ mod tests {
             saw_collapsed_arrow,
             "expected at least one collapsed large right arrow"
         );
+    }
+
+    #[test]
+    fn filtered_tree_displays_match_count_and_empty_state() {
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+
+        app.search_query = "macro".to_string();
+        let buf = render_tree_buffer(&mut app, &theme);
+        let header: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(header.contains("DEPENDENCY TREE (1/5)"));
+
+        app.search_query = "no-such-pkg".to_string();
+        let empty_buf = render_tree_buffer(&mut app, &theme);
+        let mut text = String::new();
+        for y in 0..empty_buf.area.height {
+            for x in 0..empty_buf.area.width {
+                text.push_str(empty_buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("DEPENDENCY TREE (0/5)"));
+        assert!(text.contains("No packages match \"no-such-pkg\""));
     }
 }
