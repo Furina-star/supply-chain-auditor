@@ -284,7 +284,7 @@ fn build_pane_title(app: &AppState) -> String {
                 )
             }
         }
-        (Some(pkg), None) => format!(" {prefix} — {} ", pkg.name.to_uppercase()),
+        (Some(pkg), None) => format!(" {prefix} - {} ", pkg.name.to_uppercase()),
         _ => format!(" {prefix} "),
     };
     sanitize_terminal_text(&title).into_owned()
@@ -435,11 +435,11 @@ fn push_callout_lines<'a>(
         sanitize_terminal_text(&finding.rule_id),
         finding.severity.badge()
     );
-    let badge_len = badge_text.chars().count();
+    let badge_len = Span::raw(badge_text.as_str()).width();
     let msg_budget = box_inner.saturating_sub(prefix_len + badge_len + 3);
     let clean_msg = sanitize_terminal_text(&finding.message);
-    let msg = truncate_chars(&clean_msg, msg_budget);
-    let msg_len = msg.chars().count();
+    let msg = truncate_to_width(&clean_msg, msg_budget);
+    let msg_len = Span::raw(msg.as_str()).width();
     let used = prefix_len + badge_len + 2 + msg_len;
     let right_pad = " ".repeat(box_inner.saturating_sub(used));
 
@@ -459,17 +459,34 @@ fn push_callout_lines<'a>(
     ]));
 }
 
-/// Truncates text to at most max_chars Unicode scalar values with an ellipsis.
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else if max_chars <= 1 {
-        "…".chars().take(max_chars).collect()
-    } else {
-        let mut out: String = text.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
+/// Truncates text to at most max_width display columns with an ellipsis.
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if Span::raw(text).width() <= max_width {
+        return text.to_string();
     }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+
+    let limit = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut buf = [0u8; 4];
+
+    for ch in text.chars() {
+        let s: &str = ch.encode_utf8(&mut buf);
+        let w = Span::raw(s).width();
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -934,5 +951,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn callout_card_truncates_wide_unicode_message_to_exact_border_width() {
+        let theme = Theme::default();
+        let finding = Finding {
+            rule_id: "R-AUR01".to_string(),
+            severity: Severity::Warn,
+            analyzer: auditor_core::model::AnalyzerKind::TreeSitterBash,
+            line: Some(1),
+            message: "警告テスト".repeat(10),
+        };
+        let mut lines = Vec::new();
+        push_callout_lines(&mut lines, &finding, false, 60, &theme);
+
+        assert_eq!(lines.len(), 3);
+        let top_w = lines[0].width();
+        let mid_w = lines[1].width();
+        let bot_w = lines[2].width();
+        assert_eq!(mid_w, top_w);
+        assert_eq!(bot_w, top_w);
     }
 }

@@ -20,7 +20,7 @@ use clap::{CommandFactory, Parser};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 
-use crate::app::AppState;
+use crate::app::{AppState, StatusKind};
 use crate::cli::Cli;
 use crate::event::{AppEvent, EventHandler};
 use crate::theme::Theme;
@@ -188,7 +188,7 @@ async fn tui_event_loop(
     background_job: Option<BackgroundAudit>,
     theme: &Theme,
 ) -> Result<AuditReport> {
-    let (quarantine, quarantine_warning) = match load_quarantine() {
+    let (quarantine, mut pending_quarantine_warning) = match load_quarantine() {
         Ok(list) => (list, None),
         Err(err) => (QuarantineList::default(), Some(format!("Warning: {err}"))),
     };
@@ -196,7 +196,7 @@ async fn tui_event_loop(
     let (mut events, event_tx) = EventHandler::spawn();
 
     if let Some(job) = background_job {
-        app.status_message = Some(job.status_message().to_string());
+        app.set_status(StatusKind::Info, job.status_message());
         tokio::spawn(async move {
             let outcome = match job.execute().await {
                 Ok(scanned) => AppEvent::AuditComplete(Box::new(scanned)),
@@ -205,8 +205,8 @@ async fn tui_event_loop(
             let _ = event_tx.send(outcome);
         });
     } else {
-        if let Some(warning) = quarantine_warning {
-            app.status_message = Some(warning);
+        if let Some(warning) = pending_quarantine_warning.take() {
+            app.set_status(StatusKind::Warn, warning);
         }
         drop(event_tx);
     }
@@ -242,6 +242,10 @@ async fn tui_event_loop(
                 }
                 AppEvent::AuditComplete(scanned) => {
                     app.apply_report(*scanned);
+                    // Preserve any quarantine load warning once the live scan finishes.
+                    if let Some(warning) = pending_quarantine_warning.take() {
+                        app.set_status(StatusKind::Warn, warning);
+                    }
                     dirty = true;
                 }
                 AppEvent::AuditFailed(message) => {

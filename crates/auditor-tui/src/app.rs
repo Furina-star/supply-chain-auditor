@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use auditor_core::config::{QuarantineList, save_quarantine_to_path};
-use auditor_core::model::{AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity};
+use auditor_core::model::{
+    AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -57,6 +59,15 @@ pub enum TreeRow {
     File { pkg_idx: usize, file_idx: usize },
 }
 
+/// Semantic severity driving the color of the transient header status banner.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum StatusKind {
+    #[default]
+    Info,
+    Warn,
+    Error,
+}
+
 /// Mutable UI state driven by key events and rendered by Ratatui.
 #[derive(Debug)]
 pub struct AppState {
@@ -78,6 +89,7 @@ pub struct AppState {
     pub dragging_scrollbar: bool,
     last_tree_scroll: Option<(Instant, ScrollDir)>,
     pub status_message: Option<String>,
+    pub status_kind: StatusKind,
     pub quarantine: QuarantineList,
     // None keeps quarantine changes in-memory only.
     quarantine_path: Option<PathBuf>,
@@ -104,6 +116,7 @@ impl AppState {
             dragging_scrollbar: false,
             last_tree_scroll: None,
             status_message: None,
+            status_kind: StatusKind::Info,
             quarantine: QuarantineList::default(),
             quarantine_path: None,
             should_quit: false,
@@ -122,7 +135,19 @@ impl AppState {
         self
     }
 
-    /// Marks every package in self.quarantine as Decision::Quarantined.
+    /// Sets the transient header status banner with its semantic severity.
+    pub fn set_status(&mut self, kind: StatusKind, message: impl Into<String>) {
+        self.status_kind = kind;
+        self.status_message = Some(message.into());
+    }
+
+    /// Clears any active transient header status banner.
+    pub fn clear_status(&mut self) {
+        self.status_kind = StatusKind::Info;
+        self.status_message = None;
+    }
+
+    /// Marks every package present in `self.quarantine` as [`Decision::Quarantined`].
     fn sync_quarantined_decisions(&mut self) -> usize {
         let mode = self.report.mode;
         let mut count = 0usize;
@@ -154,13 +179,18 @@ impl AppState {
         self.last_tree_scroll = None;
 
         let quarantined_count = self.sync_quarantined_decisions();
-        self.status_message = Some(if quarantined_count > 0 {
+        let unit = match self.report.mode {
+            AuditMode::Cargo => "crates",
+            AuditMode::Aur => "packages",
+        };
+        let message = if quarantined_count > 0 {
             format!(
-                "Audit complete: {pkg_count} crates scanned, {finding_count} findings, {quarantined_count} quarantined"
+                "Audit complete: {pkg_count} {unit} scanned, {finding_count} findings, {quarantined_count} quarantined"
             )
         } else {
-            format!("Audit complete: {pkg_count} crates scanned, {finding_count} findings")
-        });
+            format!("Audit complete: {pkg_count} {unit} scanned, {finding_count} findings")
+        };
+        self.set_status(StatusKind::Info, message);
     }
 
     /// Ordered list of currently visible package and file rows.
@@ -276,7 +306,7 @@ impl AppState {
                 false
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                self.status_message = None;
+                self.clear_status();
                 if self.is_in_diff_scrollbar_hitbox(col, row) {
                     self.active_pane = ActivePane::Diff;
                     self.hovered_pane = Some(ActivePane::Diff);
@@ -480,7 +510,7 @@ impl AppState {
             }
             ActivePane::Diff => {
                 let prev_scroll = self.diff_scroll;
-                self.status_message = None;
+                self.clear_status();
                 match dir {
                     ScrollDir::Up => {
                         self.diff_scroll = self.diff_scroll.saturating_sub(DIFF_SCROLL_LINES);
@@ -508,7 +538,7 @@ impl AppState {
 
     /// Scrolls or moves selection down by one page.
     pub fn page_down(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         let step = self.page_step();
         match self.active_pane {
             ActivePane::Tree => {
@@ -524,7 +554,7 @@ impl AppState {
 
     /// Scrolls or moves selection up by one page.
     pub fn page_up(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         let step = self.page_step();
         match self.active_pane {
             ActivePane::Tree => {
@@ -539,7 +569,7 @@ impl AppState {
 
     /// Jumps to the top of the currently focused pane.
     pub fn jump_top(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         match self.active_pane {
             ActivePane::Tree => self.select_row(0),
             ActivePane::Diff => self.diff_scroll = 0,
@@ -548,7 +578,7 @@ impl AppState {
 
     /// Jumps to the bottom of the currently focused pane.
     pub fn jump_bottom(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         match self.active_pane {
             ActivePane::Tree => {
                 let last = self.visible_rows().len().saturating_sub(1);
@@ -560,7 +590,7 @@ impl AppState {
 
     /// Toggles keyboard focus between the tree and diff panes.
     pub fn toggle_pane(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         self.active_pane = match self.active_pane {
             ActivePane::Tree => ActivePane::Diff,
             ActivePane::Diff => ActivePane::Tree,
@@ -569,7 +599,7 @@ impl AppState {
 
     /// Moves the tree cursor down or scrolls the diff pane down.
     pub fn move_down(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         match self.active_pane {
             ActivePane::Tree => {
                 let row_count = self.visible_rows().len();
@@ -587,7 +617,7 @@ impl AppState {
 
     /// Moves the tree cursor up or scrolls the diff pane up.
     pub fn move_up(&mut self) {
-        self.status_message = None;
+        self.clear_status();
         match self.active_pane {
             ActivePane::Tree => {
                 self.select_row(self.selected_row.saturating_sub(1));
@@ -600,7 +630,8 @@ impl AppState {
 
     /// Expands or collapses the selected package node in the tree.
     pub fn toggle_expand(&mut self) {
-        self.status_message = None;
+        self.clear_status();
+        let prev_file = self.active_file_indices();
         let rows = self.visible_rows();
         let Some(row) = rows.get(self.selected_row).copied() else {
             return;
@@ -609,7 +640,7 @@ impl AppState {
         match row {
             TreeRow::Package { pkg_idx } => {
                 if !self.report.packages[pkg_idx].files.is_empty() {
-                    self.expanded[pkg_idx] = !self.expanded[pkg_idx]
+                    self.expanded[pkg_idx] = !self.expanded[pkg_idx];
                 }
             }
             TreeRow::File { pkg_idx, .. } => {
@@ -621,8 +652,13 @@ impl AppState {
                     .position(|r| *r == TreeRow::Package { pkg_idx })
                 {
                     self.selected_row = parent_row;
+                    self.tree_state.select(Some(parent_row));
                 }
             }
+        }
+
+        if self.active_file_indices() != prev_file {
+            self.reset_diff_view();
         }
     }
 
@@ -656,23 +692,26 @@ impl AppState {
         let pkg = &mut self.report.packages[pkg_idx];
 
         if pkg.decision == Decision::Quarantined {
-            self.status_message = Some(format!(
+            let msg = format!(
                 "Blocked: {} is quarantined — press Q to unquarantine first",
                 pkg.name
-            ));
+            );
+            self.set_status(StatusKind::Error, msg);
             return;
         }
 
         if pkg.all_findings().any(Finding::blocks_auto_approve) {
-            self.status_message = Some(format!(
+            let msg = format!(
                 "Blocked: {} has CRITICAL findings — one-key approve disabled",
                 pkg.name
-            ));
+            );
+            self.set_status(StatusKind::Error, msg);
             return;
         }
 
         pkg.decision = Decision::Approved;
-        self.status_message = Some(format!("Approved {}", pkg.name));
+        let msg = format!("Approved {}", pkg.name);
+        self.set_status(StatusKind::Info, msg);
     }
 
     /// Toggles quarantine on the active package and persists when configured.
@@ -694,15 +733,19 @@ impl AppState {
                 if removed {
                     self.quarantine.add(mode, &pkg_name);
                 }
-                self.status_message = Some(format!("Failed to save quarantine.toml: {err}"));
+                self.set_status(
+                    StatusKind::Error,
+                    format!("Failed to save quarantine.toml: {err}"),
+                );
                 return;
             }
             self.report.packages[pkg_idx].decision = Decision::Pending;
-            self.status_message = Some(if self.quarantine_path.is_some() {
+            let msg = if self.quarantine_path.is_some() {
                 format!("Unquarantined {pkg_name} (updated quarantine.toml)")
             } else {
                 format!("Unquarantined {pkg_name}")
-            });
+            };
+            self.set_status(StatusKind::Info, msg);
         } else {
             let added = self.quarantine.add(mode, &pkg_name);
             if let Some(path) = self.quarantine_path.as_deref()
@@ -711,15 +754,19 @@ impl AppState {
                 if added {
                     self.quarantine.remove(mode, &pkg_name);
                 }
-                self.status_message = Some(format!("Failed to save quarantine.toml: {err}"));
+                self.set_status(
+                    StatusKind::Error,
+                    format!("Failed to save quarantine.toml: {err}"),
+                );
                 return;
             }
             self.report.packages[pkg_idx].decision = Decision::Quarantined;
-            self.status_message = Some(if self.quarantine_path.is_some() {
+            let msg = if self.quarantine_path.is_some() {
                 format!("Quarantined {pkg_name} (saved to quarantine.toml)")
             } else {
                 format!("Quarantined {pkg_name}")
-            });
+            };
+            self.set_status(StatusKind::Warn, msg);
         }
     }
 
@@ -863,7 +910,9 @@ pub fn total_diff_rows(file: &FileAudit) -> u16 {
                     .iter()
                     .filter(|f| f.line == Some(new_line))
                     .count();
-                row = row.saturating_add(CALLOUT_ROWS.saturating_mul(hits as u16));
+                row = row.saturating_add(
+                    CALLOUT_ROWS.saturating_mul(u16::try_from(hits).unwrap_or(u16::MAX)),
+                );
             }
         }
     }
@@ -873,8 +922,6 @@ pub fn total_diff_rows(file: &FileAudit) -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use auditor_core::model::AuditMode;
-
     use super::*;
     use crate::demo;
 
@@ -1457,6 +1504,7 @@ mod tests {
         state.selected_row = 3;
         state.handle_key(key(KeyCode::Char('Q')));
         assert_eq!(state.report.packages[1].decision, Decision::Quarantined);
+        assert_eq!(state.status_kind, StatusKind::Warn);
         assert!(
             state
                 .status_message
@@ -1470,6 +1518,7 @@ mod tests {
         // Approving a quarantined package must be blocked until unquarantined.
         state.handle_key(key(KeyCode::Char('a')));
         assert_eq!(state.report.packages[1].decision, Decision::Quarantined);
+        assert_eq!(state.status_kind, StatusKind::Error);
         assert!(
             state
                 .status_message
@@ -1480,6 +1529,7 @@ mod tests {
         // Pressing `Q` again unquarantines and persists the removal.
         state.handle_key(key(KeyCode::Char('Q')));
         assert_eq!(state.report.packages[1].decision, Decision::Pending);
+        assert_eq!(state.status_kind, StatusKind::Info);
         let updated = load_quarantine_from_path(&path).expect("quarantine.toml updated");
         assert!(!updated.is_quarantined(AuditMode::Cargo, "macro-magic"));
 
@@ -1538,6 +1588,7 @@ mod tests {
 
         assert_eq!(state.report.packages[1].decision, Decision::Pending);
         assert!(state.quarantine.is_empty());
+        assert_eq!(state.status_kind, StatusKind::Error);
         assert!(
             state
                 .status_message
@@ -1546,5 +1597,48 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir_as_file);
+    }
+
+    #[test]
+    fn apply_report_uses_packages_wording_in_aur_mode() {
+        let placeholder = AuditReport {
+            mode: AuditMode::Aur,
+            command: "audit aur --dry-run".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut state = AppState::new(placeholder);
+        let loaded = demo::build_report(AuditMode::Aur, "audit aur --dry-run".to_string(), true);
+
+        state.apply_report(loaded);
+
+        assert_eq!(state.status_kind, StatusKind::Info);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("5 packages scanned"))
+        );
+    }
+
+    #[test]
+    fn toggle_expand_from_second_file_resets_diff_view_and_updates_tree_state() {
+        let mut state = cargo_state();
+        // Move from `build.rs` (row 1) to `Cargo.toml` (row 2), then scroll & select finding.
+        state.selected_row = 2;
+        state.tree_state.select(Some(2));
+        state.diff_scroll = 3;
+        state.selected_finding = Some(0);
+
+        state.toggle_expand();
+
+        assert!(!state.expanded[0]);
+        assert_eq!(state.selected_row, 0);
+        assert_eq!(state.tree_state.selected(), Some(0));
+        assert_eq!(state.diff_scroll, 0);
+        assert_eq!(state.selected_finding, None);
     }
 }

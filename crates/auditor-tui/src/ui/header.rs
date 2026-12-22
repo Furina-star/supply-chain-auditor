@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-use crate::app::AppState;
+use crate::app::{AppState, StatusKind};
 use crate::theme::Theme;
 use crate::ui::{badge_text_style, sanitize_terminal_text};
 
@@ -91,7 +91,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     let (right_text, right_color) = gate_status(app, theme);
     let right_text = sanitize_terminal_text(right_text);
     let left_width: usize = spans.iter().map(Span::width).sum();
-    let right_width = right_text.chars().count() + 1;
+    let right_width = Span::raw(right_text.as_ref()).width() + 1;
 
     // Only append right-aligned status when the terminal is wide enough to avoid wrapping.
     if usize::from(inner.width) >= left_width + right_width {
@@ -133,12 +133,10 @@ fn count_package_severities(app: &AppState) -> (usize, usize, usize) {
 /// Right-aligned status text and color for the header bar.
 fn gate_status<'a>(app: &'a AppState, theme: &Theme) -> (&'a str, ratatui::style::Color) {
     if let Some(msg) = app.status_message.as_deref() {
-        let color = if msg.starts_with("Blocked") {
-            theme.crit
-        } else if msg.starts_with("Quarantined") {
-            theme.warn
-        } else {
-            theme.clean
+        let color = match app.status_kind {
+            StatusKind::Error => theme.crit,
+            StatusKind::Warn => theme.warn,
+            StatusKind::Info => theme.clean,
         };
         return (msg, color);
     }
@@ -151,5 +149,55 @@ fn gate_status<'a>(app: &'a AppState, theme: &Theme) -> (&'a str, ratatui::style
         (text, theme.crit)
     } else {
         ("READY - no critical blocks", theme.clean)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::demo;
+
+    #[test]
+    fn gate_status_uses_typed_status_kind_for_errors_and_warnings() {
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+
+        app.set_status(StatusKind::Error, "Failed to save quarantine.toml: boom");
+        assert_eq!(gate_status(&app, &theme).1, theme.crit);
+
+        app.set_status(StatusKind::Warn, "Warning: malformed quarantine.toml");
+        assert_eq!(gate_status(&app, &theme).1, theme.warn);
+
+        app.set_status(StatusKind::Info, "Approved demo");
+        assert_eq!(gate_status(&app, &theme).1, theme.clean);
+    }
+
+    #[test]
+    fn header_render_handles_wide_unicode_status_without_overflow() {
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        // Wide CJK glyphs occupy 2 terminal columns per char.
+        app.set_status(StatusKind::Warn, "警告テスト");
+
+        let backend = TestBackend::new(90, 3);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("header should render cleanly");
+
+        let buf = terminal.backend().buffer();
+        // Right rounded border stays intact on row 1 (col 89).
+        assert_eq!(buf[(89, 1)].symbol(), "│");
     }
 }
