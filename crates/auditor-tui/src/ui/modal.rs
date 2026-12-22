@@ -1,17 +1,143 @@
 //! Centered modal overlay frame renderer respecting the active UI theme.
 
+use auditor_core::model::Severity;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::app::AppState;
+use crate::app::{ActiveModal, AppState};
 use crate::theme::Theme;
 use crate::ui::{badge_text_style, sanitize_terminal_text};
 
-/// Layout and chrome config for a centered modal overlay frame.
-#[cfg_attr(not(test), allow(dead_code))]
+// Outer width target for the Help & Rule Legend modal.
+const HELP_MAX_WIDTH: u16 = 82;
+
+// Outer height target for the Help & Rule Legend modal.
+const HELP_MAX_HEIGHT: u16 = 21;
+
+// Paired left/right keybinding entries rendered on one row of the Help modal.
+struct HelpKeyPair {
+    left_key: &'static str,
+    left_desc: &'static str,
+    right_key: &'static str,
+    right_desc: &'static str,
+}
+
+// Built-in static analysis rule row rendered in the Help modal.
+struct HelpRuleEntry {
+    id: &'static str,
+    severity: Severity,
+    mode: &'static str,
+    summary: &'static str,
+}
+
+// Finalized keybinding entries displayed in the Help modal.
+const HELP_KEYS: &[HelpKeyPair] = &[
+    HelpKeyPair {
+        left_key: "j/k, ↑/↓",
+        left_desc: "Move / scroll",
+        right_key: "a",
+        right_desc: "Approve (blocks CRIT)",
+    },
+    HelpKeyPair {
+        left_key: "Enter/Space",
+        left_desc: "Expand / collapse",
+        right_key: "x / Esc",
+        right_desc: "Abort & exit non-zero",
+    },
+    HelpKeyPair {
+        left_key: "Tab",
+        left_desc: "Switch Tree/Diff",
+        right_key: "Q",
+        right_desc: "Quarantine package",
+    },
+    HelpKeyPair {
+        left_key: "n / N",
+        left_desc: "Next/prev finding",
+        right_key: "e",
+        right_desc: "Export JSON & MD logs",
+    },
+    HelpKeyPair {
+        left_key: "/",
+        left_desc: "Filter packages",
+        right_key: "?",
+        right_desc: "Toggle help & rules",
+    },
+    HelpKeyPair {
+        left_key: "g/G, PgUp/Dn",
+        left_desc: "Top/bot & page",
+        right_key: "Ctrl+c",
+        right_desc: "Abort immediately",
+    },
+];
+
+// Built-in Cargo and AUR static analysis rules displayed in the Help modal.
+const HELP_RULES: &[HelpRuleEntry] = &[
+    HelpRuleEntry {
+        id: "R-RS01",
+        severity: Severity::Critical,
+        mode: "Cargo",
+        summary: "Process spawn (Command, duct) in build/macro",
+    },
+    HelpRuleEntry {
+        id: "R-RS02",
+        severity: Severity::Critical,
+        mode: "Cargo",
+        summary: "Network call (TcpStream, reqwest, ureq, curl)",
+    },
+    HelpRuleEntry {
+        id: "R-RS03",
+        severity: Severity::High,
+        mode: "Cargo",
+        summary: "Sensitive paths (~/.ssh, /etc) or obfuscation",
+    },
+    HelpRuleEntry {
+        id: "R-RS04",
+        severity: Severity::Warn,
+        mode: "Cargo",
+        summary: "New build.rs or proc-macro in lockfile delta",
+    },
+    HelpRuleEntry {
+        id: "R-RS05",
+        severity: Severity::Warn,
+        mode: "Cargo",
+        summary: "Broad env harvesting (std::env::vars())",
+    },
+    HelpRuleEntry {
+        id: "R-SH01",
+        severity: Severity::Critical,
+        mode: "AUR",
+        summary: "Remote piped exec (curl/wget | sh, base64)",
+    },
+    HelpRuleEntry {
+        id: "R-SH02",
+        severity: Severity::High,
+        mode: "AUR",
+        summary: "Obfuscation (eval, xxd, one-liners, raw IPs)",
+    },
+    HelpRuleEntry {
+        id: "R-AUR02",
+        severity: Severity::Warn,
+        mode: "AUR",
+        summary: "# Maintainer: changed vs. cached revision",
+    },
+    HelpRuleEntry {
+        id: "R-AUR03",
+        severity: Severity::Warn,
+        mode: "AUR",
+        summary: "SKIP checksum on non-VCS remote sources",
+    },
+    HelpRuleEntry {
+        id: "R-AUR04",
+        severity: Severity::High,
+        mode: "AUR",
+        summary: ".install systemd, /etc, or privileged calls",
+    },
+];
+
+/// Layout and chrome configuration for a centered modal overlay frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ModalFrame<'a> {
     pub(super) title: &'a str,
@@ -22,10 +148,90 @@ pub(super) struct ModalFrame<'a> {
 }
 
 /// Renders any active modal overlay above the 3-pane workspace.
-pub(super) fn render(_frame: &mut Frame, _area: Rect, _app: &AppState, _theme: &Theme) {}
+pub(super) fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
+    match app.active_modal {
+        Some(ActiveModal::Help) => render_help_modal(frame, area, theme),
+        None => {}
+    }
+}
 
-/// Computes a Rect centered inside area, clamped to max_width by max_height.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Renders the Help & Rule Legend modal listing keybindings and built-in rules.
+fn render_help_modal(frame: &mut Frame, area: Rect, theme: &Theme) {
+    let inner = render_frame(
+        frame,
+        area,
+        ModalFrame {
+            title: "HELP & RULE LEGEND",
+            footer_hint: Some("? / Esc / q Close"),
+            border_color: theme.accent,
+            max_width: HELP_MAX_WIDTH,
+            max_height: HELP_MAX_HEIGHT,
+        },
+        theme,
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut lines = Vec::with_capacity(HELP_KEYS.len() + HELP_RULES.len() + 3);
+    lines.push(Line::from(Span::styled(
+        " KEYBINDINGS",
+        badge_text_style(theme.accent, theme),
+    )));
+
+    for pair in HELP_KEYS {
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                format!("{:<12}", pair.left_key),
+                badge_text_style(theme.accent_dim, theme),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                format!("{:<20}", pair.left_desc),
+                Style::default().fg(theme.fg),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("{:<9}", pair.right_key),
+                badge_text_style(theme.accent_dim, theme),
+            ),
+            Span::raw(" "),
+            Span::styled(pair.right_desc, Style::default().fg(theme.fg)),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        " BUILT-IN RULES",
+        badge_text_style(theme.accent, theme),
+    )));
+
+    for rule in HELP_RULES {
+        let sev_color = match rule.severity {
+            Severity::Critical => theme.crit,
+            Severity::High | Severity::Warn => theme.warn,
+            Severity::Info => theme.clean,
+        };
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(format!("{:<8}", rule.id), badge_text_style(theme.fg, theme)),
+            Span::styled(
+                format!("{:<9}", rule.severity.badge()),
+                badge_text_style(sev_color, theme),
+            ),
+            Span::styled(
+                format!("{:<7}", rule.mode),
+                Style::default().fg(theme.accent_dim),
+            ),
+            Span::styled(rule.summary, Style::default().fg(theme.fg)),
+        ]));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Computes a [`Rect`] centered inside `area`, clamped to `max_width` by `max_height`.
 pub(super) fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect {
     let width = max_width.min(area.width);
     let height = max_height.min(area.height);
@@ -39,7 +245,6 @@ pub(super) fn centered_rect(area: Rect, max_width: u16, max_height: u16) -> Rect
 }
 
 /// Clears a centered region inside area, draws a themed modal frame, and returns its inner Rect.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn render_frame(
     frame: &mut Frame,
     area: Rect,
@@ -222,5 +427,89 @@ mod tests {
                 assert_eq!(inner.height, 0);
             })
             .expect("tiny modal should render without panicking");
+    }
+
+    #[test]
+    fn help_modal_renders_all_keybindings_and_builtin_rules_at_80x24() {
+        use auditor_core::model::AuditMode;
+
+        use crate::app::ActiveModal;
+        use crate::demo;
+
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        app.active_modal = Some(ActiveModal::Help);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("help modal should render");
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+
+        for expected in [
+            "HELP & RULE LEGEND",
+            "KEYBINDINGS",
+            "BUILT-IN RULES",
+            "j/k",
+            "Enter/Space",
+            "Tab",
+            "n / N",
+            "/",
+            "Approve",
+            "x / Esc",
+            "Quarantine",
+            "Export",
+            "?",
+            "R-RS01",
+            "R-RS02",
+            "R-RS03",
+            "R-RS04",
+            "R-RS05",
+            "R-SH01",
+            "R-SH02",
+            "R-AUR02",
+            "R-AUR03",
+            "R-AUR04",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "expected {expected:?} inside 80x24 help modal:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_modal_renders_cleanly_on_tiny_40x12_without_panicking() {
+        use auditor_core::model::AuditMode;
+
+        use crate::app::ActiveModal;
+        use crate::demo;
+
+        let theme = Theme::monochrome();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Aur,
+            "--demo aur".to_string(),
+            true,
+        ));
+        app.active_modal = Some(ActiveModal::Help);
+
+        let backend = TestBackend::new(40, 12);
+        let mut terminal = Terminal::new(backend).expect("tiny terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .expect("help modal should render without panicking at 40x12");
     }
 }

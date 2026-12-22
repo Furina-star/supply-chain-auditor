@@ -27,6 +27,7 @@ pub fn render(frame: &mut Frame, area: Rect, _app: &AppState, theme: &Theme) {
     push_hint(&mut spans, "a", "Approve", theme.clean, theme);
     push_hint(&mut spans, "x", "Abort", theme.crit, theme);
     push_hint(&mut spans, "Q", "Quarantine", theme.warn, theme);
+    push_hint(&mut spans, "?", "Help", theme.accent, theme);
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.surface)),

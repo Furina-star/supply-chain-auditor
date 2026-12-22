@@ -73,6 +73,12 @@ pub enum StatusKind {
     Error,
 }
 
+/// Active modal overlay rendered above the 3-pane workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveModal {
+    Help,
+}
+
 /// Mutable UI state driven by key events and rendered by Ratatui.
 #[derive(Debug)]
 pub struct AppState {
@@ -100,6 +106,7 @@ pub struct AppState {
     quarantine_path: Option<PathBuf>,
     // Directory where e writes timestamped .json and .md audit logs.
     export_dir: Option<PathBuf>,
+    pub active_modal: Option<ActiveModal>,
     pub should_quit: bool,
 }
 
@@ -127,6 +134,7 @@ impl AppState {
             quarantine: QuarantineList::default(),
             quarantine_path: None,
             export_dir: None,
+            active_modal: None,
             should_quit: false,
         }
     }
@@ -261,6 +269,10 @@ impl AppState {
             self.abort();
             return;
         }
+        if let Some(modal) = self.active_modal {
+            self.handle_modal_key(modal, key);
+            return;
+        }
         if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.page_down();
             return;
@@ -289,8 +301,39 @@ impl AppState {
             KeyCode::Char('a') => self.approve_selected(),
             KeyCode::Char('Q') => self.quarantine_selected(),
             KeyCode::Char('e') => self.export_report(),
+            KeyCode::Char('?') => self.toggle_help(),
             _ => {}
         }
+    }
+
+    /// Handles keyboard input while a modal overlay is active.
+    fn handle_modal_key(&mut self, modal: ActiveModal, key: KeyEvent) {
+        match modal {
+            ActiveModal::Help => match key.code {
+                // Swallow `x` to close Help instead of aborting an audit while reading docs.
+                KeyCode::Esc
+                | KeyCode::Char('?' | 'q' | 'x')
+                | KeyCode::Enter
+                | KeyCode::Char(' ') => self.close_modal(),
+                _ => {}
+            },
+        }
+    }
+
+    /// Toggles the Help and Rule Legend modal overlay.
+    pub fn toggle_help(&mut self) {
+        self.active_modal = match self.active_modal {
+            Some(ActiveModal::Help) => None,
+            None => {
+                self.dragging_scrollbar = false;
+                Some(ActiveModal::Help)
+            }
+        };
+    }
+
+    /// Dismisses any currently open modal overlay.
+    pub fn close_modal(&mut self) {
+        self.active_modal = None;
     }
 
     /// Dispatches a mouse event using the current monotonic timestamp.
@@ -300,6 +343,9 @@ impl AppState {
 
     /// Dispatches a mouse event and returns true when rendered state changed.
     pub fn handle_mouse_at(&mut self, mouse: MouseEvent, now: Instant) -> bool {
+        if self.active_modal.is_some() {
+            return false;
+        }
         let col = mouse.column;
         let row = mouse.row;
 
@@ -1806,5 +1852,53 @@ mod tests {
                 .as_deref()
                 .is_some_and(|msg| msg.contains("Failed to export audit report"))
         );
+    }
+
+    #[test]
+    fn help_modal_toggles_and_blocks_background_input() {
+        let mut state = cargo_state();
+        state.layout = standard_layout();
+        let initial_row = state.selected_row;
+        let t0 = Instant::now();
+
+        state.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(state.active_modal, Some(ActiveModal::Help));
+
+        // Background navigation, actions, and mouse events are swallowed while Help is open.
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('a'),
+            KeyCode::Char('Q'),
+            KeyCode::Char('e'),
+            KeyCode::Tab,
+        ] {
+            state.handle_key(key(code));
+        }
+        assert_eq!(state.selected_row, initial_row);
+        assert_eq!(state.active_pane, ActivePane::Tree);
+        assert_eq!(state.report.packages[0].decision, Decision::Pending);
+        assert!(!state.should_quit);
+        assert!(!state.handle_mouse_at(mouse(MouseEventKind::Down(MouseButton::Left), 60, 10), t0));
+        assert!(!state.handle_mouse_at(mouse(MouseEventKind::ScrollDown, 10, 10), t0));
+
+        // Pressing `x` closes Help instead of aborting the audit.
+        state.handle_key(key(KeyCode::Char('x')));
+        assert_eq!(state.active_modal, None);
+        assert!(!state.should_quit);
+
+        // `?`, `Esc`, and `q` also dismiss it, while `Ctrl+C` still aborts.
+        state.handle_key(key(KeyCode::Char('?')));
+        state.handle_key(key(KeyCode::Esc));
+        assert_eq!(state.active_modal, None);
+
+        state.handle_key(key(KeyCode::Char('?')));
+        state.handle_key(key(KeyCode::Char('q')));
+        assert_eq!(state.active_modal, None);
+
+        state.handle_key(key(KeyCode::Char('?')));
+        state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(state.should_quit);
+        assert_eq!(state.report.decision, Decision::Aborted);
     }
 }
