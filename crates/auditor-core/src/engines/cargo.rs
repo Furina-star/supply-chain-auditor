@@ -82,6 +82,13 @@ impl LockedPackage {
             .as_deref()
             .is_some_and(|src| src.starts_with("registry+"))
     }
+
+    /// True when this package originates from a Git repository (git+...).
+    pub fn is_git(&self) -> bool {
+        self.source
+            .as_deref()
+            .is_some_and(|src| src.starts_with("git+"))
+    }
 }
 
 // Top-level Cargo.lock TOML envelope.
@@ -99,7 +106,17 @@ pub struct CrateDelta {
     pub new_version: String,
 }
 
-/// Dependency graph metadata extracted for a single `(name, version)` crate.
+/// Git-sourced crate (git+...) flagged for manual review in the audit report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDependencyDelta {
+    pub name: String,
+    pub old_version: Option<String>,
+    pub new_version: String,
+    pub old_source: Option<String>,
+    pub new_source: String,
+}
+
+/// Dependency graph metadata for a single (name, version) crate.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CrateGraphInfo {
     // Shortest chain from a workspace member to this crate, excluding the crate itself.
@@ -240,6 +257,100 @@ pub fn compute_lockfile_deltas(
             new_version: pkg.version.clone(),
         })
         .collect()
+}
+
+/// Computes new or updated git+ dependencies between an optional baseline and the current lockfile.
+pub fn compute_git_deltas(
+    old_lock: Option<&[LockedPackage]>,
+    new_lock: &[LockedPackage],
+) -> Vec<GitDependencyDelta> {
+    let Some(old_lock) = old_lock else {
+        return new_lock
+            .iter()
+            .filter_map(|pkg| {
+                let source = pkg
+                    .source
+                    .as_deref()
+                    .filter(|src| src.starts_with("git+"))?;
+                Some(GitDependencyDelta {
+                    name: pkg.name.clone(),
+                    old_version: None,
+                    new_version: pkg.version.clone(),
+                    old_source: None,
+                    new_source: source.to_string(),
+                })
+            })
+            .collect();
+    };
+
+    let old_exact: HashSet<(&str, &str, &str)> = old_lock
+        .iter()
+        .filter_map(|pkg| {
+            let source = pkg
+                .source
+                .as_deref()
+                .filter(|src| src.starts_with("git+"))?;
+            Some((pkg.name.as_str(), pkg.version.as_str(), source))
+        })
+        .collect();
+
+    let new_exact: HashSet<(&str, &str, &str)> = new_lock
+        .iter()
+        .filter_map(|pkg| {
+            let source = pkg
+                .source
+                .as_deref()
+                .filter(|src| src.starts_with("git+"))?;
+            Some((pkg.name.as_str(), pkg.version.as_str(), source))
+        })
+        .collect();
+
+    // Track removed Git entries so commit-hash or version updates diff cleanly.
+    let mut removed_by_name: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for pkg in old_lock {
+        let Some(source) = pkg.source.as_deref().filter(|src| src.starts_with("git+")) else {
+            continue;
+        };
+        if !new_exact.contains(&(pkg.name.as_str(), pkg.version.as_str(), source)) {
+            removed_by_name
+                .entry(pkg.name.as_str())
+                .or_default()
+                .push((pkg.version.as_str(), source));
+        }
+    }
+
+    let mut deltas = Vec::new();
+    for pkg in new_lock {
+        let Some(source) = pkg.source.as_deref().filter(|src| src.starts_with("git+")) else {
+            continue;
+        };
+        if old_exact.contains(&(pkg.name.as_str(), pkg.version.as_str(), source)) {
+            continue;
+        }
+
+        let previous = removed_by_name
+            .get_mut(pkg.name.as_str())
+            .and_then(|cands| {
+                if cands.is_empty() {
+                    return None;
+                }
+                let pos = cands
+                    .iter()
+                    .position(|(ver, _)| *ver == pkg.version.as_str())
+                    .unwrap_or(0);
+                Some(cands.remove(pos))
+            });
+
+        deltas.push(GitDependencyDelta {
+            name: pkg.name.clone(),
+            old_version: previous.map(|(ver, _)| ver.to_string()),
+            new_version: pkg.version.clone(),
+            old_source: previous.map(|(_, src)| src.to_string()),
+            new_source: source.to_string(),
+        });
+    }
+
+    deltas
 }
 
 /// Normalizes a crate-relative path to forward slashes and rejects traversal or absolute paths.
@@ -838,7 +949,65 @@ pub fn audit_crate_files(
     }
 }
 
-/// Normalizes a manifest path so either a directory or Cargo.toml works.
+/// Builds a warning finding surfacing a git+ dependency that bypasses registry .crate inspection.
+fn git_dependency_finding(source: &str, graph_info: Option<&CrateGraphInfo>) -> Finding {
+    let extra_risk = match graph_info {
+        Some(info) if info.has_build_script && info.is_proc_macro => {
+            " and defines both a build script and a proc-macro"
+        }
+        Some(info) if info.has_build_script => " and defines a custom build script",
+        Some(info) if info.is_proc_macro => " and compiles as a proc-macro",
+        _ => "",
+    };
+
+    Finding {
+        rule_id: "R-GIT".to_string(),
+        severity: Severity::Warn,
+        analyzer: AnalyzerKind::Metadata,
+        line: Some(1),
+        message: format!(
+            "Git dependency (`{source}`) bypasses registry `.crate` tarball inspection{extra_risk}; manual review recommended"
+        ),
+    }
+}
+
+/// Builds a PackageAudit surfacing a git+ dependency with a lockfile diff and warning finding.
+pub fn audit_git_package(
+    delta: &GitDependencyDelta,
+    graph_info: Option<&CrateGraphInfo>,
+) -> PackageAudit {
+    let dependency_path = graph_info
+        .map(|info| info.dependency_path.clone())
+        .unwrap_or_default();
+
+    let new_snippet = format!("source = \"{}\"\n", delta.new_source);
+    let old_snippet = delta
+        .old_source
+        .as_deref()
+        .map(|src| format!("source = \"{src}\"\n"));
+
+    let findings = vec![git_dependency_finding(&delta.new_source, graph_info)];
+    let mut hunks = unified_diff(old_snippet.as_deref(), &new_snippet, DEFAULT_CONTEXT_LINES);
+    ensure_finding_hunks(&mut hunks, &new_snippet, &findings, DEFAULT_CONTEXT_LINES);
+
+    PackageAudit {
+        name: delta.name.clone(),
+        old_version: delta.old_version.clone(),
+        new_version: delta.new_version.clone(),
+        dependency_path,
+        status_note: Some("git dep".to_string()),
+        decision: Decision::Pending,
+        files: vec![FileAudit {
+            path: "Cargo.lock".to_string(),
+            is_new: delta.old_source.is_none(),
+            analyzer: AnalyzerKind::Metadata,
+            hunks,
+            findings,
+        }],
+    }
+}
+
+/// Normalizes a manifest path argument so passing either a directory or `Cargo.toml` works.
 fn resolve_manifest_path(path: &Path) -> PathBuf {
     if path.is_dir() {
         path.join("Cargo.toml")
@@ -889,27 +1058,24 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
     let current_packages = parse_lockfile(&current_lock_content)?;
 
     // Use explicit baseline if provided; otherwise compare against Git `HEAD` when `Cargo.lock` changed.
-    let (deltas, is_delta_mode) = if let Some(prev_content) = options.previous_lockfile.as_deref() {
-        let old_packages = parse_lockfile(prev_content)?;
-        (
-            compute_lockfile_deltas(Some(&old_packages), &current_packages),
-            true,
-        )
+    let old_packages = if let Some(prev_content) = options.previous_lockfile.as_deref() {
+        Some(parse_lockfile(prev_content)?)
     } else if let Some(head_content) = read_git_head_lockfile(workspace_root)
         && head_content != current_lock_content
-        && let Ok(old_packages) = parse_lockfile(&head_content)
+        && let Ok(parsed) = parse_lockfile(&head_content)
     {
-        (
-            compute_lockfile_deltas(Some(&old_packages), &current_packages),
-            true,
-        )
+        Some(parsed)
     } else {
-        (compute_lockfile_deltas(None, &current_packages), false)
+        None
     };
+
+    let is_delta_mode = old_packages.is_some();
+    let deltas = compute_lockfile_deltas(old_packages.as_deref(), &current_packages);
+    let git_deltas = compute_git_deltas(old_packages.as_deref(), &current_packages);
 
     let graph_map = extract_graph_info(&metadata);
     let cargo_home = resolve_cargo_home();
-    let mut packages = Vec::with_capacity(deltas.len());
+    let mut packages = Vec::with_capacity(deltas.len() + git_deltas.len());
 
     for delta in &deltas {
         let graph_info = graph_map.get(&(delta.name.clone(), delta.new_version.clone()));
@@ -954,6 +1120,11 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
             is_delta_mode,
             &custom_rules,
         ));
+    }
+
+    for git_delta in &git_deltas {
+        let graph_info = graph_map.get(&(git_delta.name.clone(), git_delta.new_version.clone()));
+        packages.push(audit_git_package(git_delta, graph_info));
     }
 
     sort_packages_by_risk(&mut packages);
@@ -1698,5 +1869,113 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
                 },
             ]
         );
+    }
+
+    #[test]
+    fn compute_git_deltas_detects_new_and_commit_bumped_git_dependencies() {
+        let old_lock = r#"
+version = 4
+
+[[package]]
+name = "my-app"
+version = "0.1.0"
+
+[[package]]
+name = "git-tool"
+version = "0.1.0"
+source = "git+https://example.invalid/git-tool?branch=main#1111111111111111"
+"#;
+        let new_lock = r#"
+version = 4
+
+[[package]]
+name = "my-app"
+version = "0.1.0"
+
+[[package]]
+name = "git-tool"
+version = "0.1.0"
+source = "git+https://example.invalid/git-tool?branch=main#2222222222222222"
+
+[[package]]
+name = "fresh-git"
+version = "0.2.0"
+source = "git+https://example.invalid/fresh-git#aaaaaaaaaaaaaaaa"
+"#;
+
+        let old = parse_lockfile(old_lock).expect("old lock");
+        let new = parse_lockfile(new_lock).expect("new lock");
+
+        assert!(!new[0].is_git());
+        assert!(new[1].is_git());
+        assert!(new[2].is_git());
+
+        let deltas = compute_git_deltas(Some(&old), &new);
+        assert_eq!(
+            deltas,
+            vec![
+                GitDependencyDelta {
+                    name: "git-tool".to_string(),
+                    old_version: Some("0.1.0".to_string()),
+                    new_version: "0.1.0".to_string(),
+                    old_source: Some(
+                        "git+https://example.invalid/git-tool?branch=main#1111111111111111"
+                            .to_string(),
+                    ),
+                    new_source: "git+https://example.invalid/git-tool?branch=main#2222222222222222"
+                        .to_string(),
+                },
+                GitDependencyDelta {
+                    name: "fresh-git".to_string(),
+                    old_version: None,
+                    new_version: "0.2.0".to_string(),
+                    old_source: None,
+                    new_source: "git+https://example.invalid/fresh-git#aaaaaaaaaaaaaaaa"
+                        .to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_git_package_surfaces_warning_finding_and_scored_report_entry() {
+        let delta = GitDependencyDelta {
+            name: "sketchy-git".to_string(),
+            old_version: None,
+            new_version: "0.1.0".to_string(),
+            old_source: None,
+            new_source: "git+https://example.invalid/sketchy#deadbeef".to_string(),
+        };
+        let graph_info = CrateGraphInfo {
+            dependency_path: vec!["my-app".to_string()],
+            has_build_script: true,
+            ..Default::default()
+        };
+
+        let pkg = audit_git_package(&delta, Some(&graph_info));
+        assert_eq!(pkg.status_note.as_deref(), Some("git dep"));
+        assert_eq!(pkg.dependency_path, vec!["my-app"]);
+        assert_eq!(pkg.files.len(), 1);
+        assert_eq!(pkg.files[0].path, "Cargo.lock");
+        assert!(pkg.files[0].is_new);
+        assert!(!pkg.files[0].hunks.is_empty());
+        assert!(pkg.all_findings().any(|f| {
+            f.rule_id == "R-GIT"
+                && f.severity == Severity::Warn
+                && f.message.contains("custom build script")
+        }));
+
+        let mut report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo --dry-run".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: vec![pkg],
+        };
+        apply_report_score(&mut report);
+        assert_eq!(report.risk_score, 12);
+        assert_eq!(report.risk_band, RiskBand::Low);
     }
 }
