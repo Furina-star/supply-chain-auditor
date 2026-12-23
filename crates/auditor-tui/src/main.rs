@@ -17,7 +17,8 @@ use auditor_core::config::{
     load_config, load_quarantine,
 };
 use auditor_core::engines::aur::{
-    AurAuditOptions, audit_aur, default_aur_cache_dir, ensure_arch_environment,
+    AurAuditOptions, AurFetchedFiles, AurPackageInfo, audit_aur, audit_aur_with_snapshots,
+    default_aur_cache_dir, ensure_arch_environment,
 };
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::export::export_report_json;
@@ -31,7 +32,7 @@ use crate::cli::{AuditTarget, Cli, Command, ThemeChoice};
 use crate::event::{AppEvent, EventHandler};
 use crate::gatekeeper::{
     CargoAction, GatekeeperPlan, build_plan, execute_commands, has_unresolved_critical,
-    persist_approved_aur_revisions,
+    save_approved_aur_revisions,
 };
 use crate::theme::Theme;
 
@@ -71,7 +72,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
     let theme_choice = resolve_theme_choice(args.theme, app_config.theme);
     let active_theme = Theme::load(Some(theme_choice), args.colors_disabled());
 
-    let final_report = if args.json {
+    let (final_report, aur_snapshots) = if args.json {
         let report = if args.demo.is_some() {
             demo::build_report(mode, args.command_label(), args.dry_run)
         } else if mode == AuditMode::Cargo {
@@ -80,7 +81,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
             audit_aur(&args.aur_options()).await?
         };
         println!("{}", export_report_json(&report)?);
-        report
+        (report, Vec::new())
     } else {
         let (initial_report, background_job) = if args.demo.is_some() {
             (
@@ -100,7 +101,8 @@ async fn run(args: &Cli) -> Result<ExitCode> {
                 Some(BackgroundAudit::Aur(args.aur_options())),
             )
         };
-        run_tui(initial_report, background_job, &active_theme).await?
+        let outcome = run_tui(initial_report, background_job, &active_theme).await?;
+        (outcome.report, outcome.aur_snapshots)
     };
 
     if !args.json && args.demo.is_none() {
@@ -125,7 +127,7 @@ async fn run(args: &Cli) -> Result<ExitCode> {
                 if final_report.mode == AuditMode::Aur
                     && let Some(cache_root) = default_aur_cache_dir()
                     && let Err(err) =
-                        persist_approved_aur_revisions(&final_report, &cache_root).await
+                        save_approved_aur_revisions(&cache_root, &final_report, &aur_snapshots)
                 {
                     eprintln!("warning: failed to update AUR revision cache: {err}");
                 }
@@ -192,6 +194,12 @@ fn exit_code_for_report(report: &AuditReport) -> ExitCode {
     }
 }
 
+/// Final TUI audit state returned once the user finishes or aborts.
+struct TuiAuditOutcome {
+    report: AuditReport,
+    aur_snapshots: Vec<(AurPackageInfo, AurFetchedFiles)>,
+}
+
 /// Background live audit job executed asynchronously while the TUI stays responsive.
 enum BackgroundAudit {
     Cargo(CargoAuditOptions),
@@ -207,11 +215,20 @@ impl BackgroundAudit {
         }
     }
 
-    /// Runs the configured background audit and returns the scored report.
-    async fn execute(self) -> Result<AuditReport> {
+    /// Runs the configured background audit and returns the scored report plus any AUR snapshots.
+    async fn execute(self) -> Result<TuiAuditOutcome> {
         match self {
-            Self::Cargo(options) => run_cargo_audit_async(options).await,
-            Self::Aur(options) => audit_aur(&options).await.map_err(Into::into),
+            Self::Cargo(options) => Ok(TuiAuditOutcome {
+                report: run_cargo_audit_async(options).await?,
+                aur_snapshots: Vec::new(),
+            }),
+            Self::Aur(options) => {
+                let outcome = audit_aur_with_snapshots(&options).await?;
+                Ok(TuiAuditOutcome {
+                    report: outcome.report,
+                    aur_snapshots: outcome.snapshots,
+                })
+            }
         }
     }
 }
@@ -239,7 +256,7 @@ async fn run_tui(
     report: AuditReport,
     background_job: Option<BackgroundAudit>,
     theme: &Theme,
-) -> Result<AuditReport> {
+) -> Result<TuiAuditOutcome> {
     let mut terminal = ratatui::init();
     let _mouse_guard = MouseCaptureGuard::enable().ok();
     let result = tui_event_loop(&mut terminal, report, background_job, theme).await;
@@ -254,7 +271,7 @@ async fn tui_event_loop(
     report: AuditReport,
     background_job: Option<BackgroundAudit>,
     theme: &Theme,
-) -> Result<AuditReport> {
+) -> Result<TuiAuditOutcome> {
     let (quarantine, mut pending_quarantine_warning) = match load_quarantine() {
         Ok(list) => (list, None),
         Err(err) => (QuarantineList::default(), Some(format!("Warning: {err}"))),
@@ -263,13 +280,17 @@ async fn tui_event_loop(
     let mut app = AppState::new(report)
         .with_quarantine(quarantine, default_quarantine_path())
         .with_export_dir(export_dir);
+    let mut aur_snapshots = Vec::new();
     let (mut events, event_tx) = EventHandler::spawn();
 
     if let Some(job) = background_job {
         app.set_status(StatusKind::Info, job.status_message());
         tokio::spawn(async move {
             let outcome = match job.execute().await {
-                Ok(scanned) => AppEvent::AuditComplete(Box::new(scanned)),
+                Ok(scanned) => AppEvent::AuditComplete {
+                    report: Box::new(scanned.report),
+                    aur_snapshots: scanned.aur_snapshots,
+                },
                 Err(err) => AppEvent::AuditFailed(format!("{err:#}")),
             };
             let _ = event_tx.send(outcome);
@@ -310,8 +331,12 @@ async fn tui_event_loop(
                 AppEvent::Resize => {
                     dirty = true;
                 }
-                AppEvent::AuditComplete(scanned) => {
-                    app.apply_report(*scanned);
+                AppEvent::AuditComplete {
+                    report,
+                    aur_snapshots: snapshots,
+                } => {
+                    app.apply_report(*report);
+                    aur_snapshots = snapshots;
                     // Preserve any quarantine load warning once the live scan finishes.
                     if let Some(warning) = pending_quarantine_warning.take() {
                         app.set_status(StatusKind::Warn, warning);
@@ -330,7 +355,10 @@ async fn tui_event_loop(
         }
     }
 
-    Ok(app.report)
+    Ok(TuiAuditOutcome {
+        report: app.report,
+        aur_snapshots,
+    })
 }
 
 #[cfg(test)]

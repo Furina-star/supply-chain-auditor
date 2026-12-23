@@ -786,14 +786,28 @@ fn finalize_aur_report(mut packages: Vec<PackageAudit>, dry_run: bool) -> AuditR
     report
 }
 
-/// Runs a full zero-execution AUR audit and returns a scored AuditReport.
-pub async fn audit_aur(options: &AurAuditOptions) -> Result<AuditReport, AurError> {
+/// Scored AUR audit report paired with the exact fetched snapshots inspected.
+#[derive(Debug, Clone)]
+pub struct AurAuditOutcome {
+    pub report: AuditReport,
+    // Exact `(metadata, files)` captured during scanning so cache saves never
+    // make a second network round-trip after approval.
+    pub snapshots: Vec<(AurPackageInfo, AurFetchedFiles)>,
+}
+
+/// Runs a full zero-execution AUR audit and returns both the report and fetched snapshots.
+pub async fn audit_aur_with_snapshots(
+    options: &AurAuditOptions,
+) -> Result<AurAuditOutcome, AurError> {
     // Compile custom rules before touching `pacman` or the network so invalid `rules.toml` fails fast.
     let custom_rules = CustomRuleRunner::compile_or_load(options.custom_rules.as_deref())?;
 
     let targets = resolve_aur_targets(&options.packages)?;
     if targets.is_empty() {
-        return Ok(finalize_aur_report(Vec::new(), options.dry_run));
+        return Ok(AurAuditOutcome {
+            report: finalize_aur_report(Vec::new(), options.dry_run),
+            snapshots: Vec::new(),
+        });
     }
 
     let client = build_aur_client()?;
@@ -807,6 +821,7 @@ pub async fn audit_aur(options: &AurAuditOptions) -> Result<AuditReport, AurErro
 
     let cache_root = options.cache_dir.clone().or_else(default_aur_cache_dir);
     let mut packages = Vec::with_capacity(targets.len());
+    let mut snapshots = Vec::with_capacity(targets.len());
 
     for target in &targets {
         let Some(info) = info_by_name.get(&target.name) else {
@@ -839,9 +854,18 @@ pub async fn audit_aur(options: &AurAuditOptions) -> Result<AuditReport, AurErro
             &fetched,
             &custom_rules,
         ));
+        snapshots.push((info.clone(), fetched));
     }
 
-    Ok(finalize_aur_report(packages, options.dry_run))
+    Ok(AurAuditOutcome {
+        report: finalize_aur_report(packages, options.dry_run),
+        snapshots,
+    })
+}
+
+/// Runs a full zero-execution AUR audit and returns a scored AuditReport.
+pub async fn audit_aur(options: &AurAuditOptions) -> Result<AuditReport, AurError> {
+    Ok(audit_aur_with_snapshots(options).await?.report)
 }
 
 #[cfg(test)]

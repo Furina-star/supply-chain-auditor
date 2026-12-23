@@ -8,8 +8,7 @@ use std::process::{Command, Stdio};
 
 use auditor_core::config::AurHelper;
 use auditor_core::engines::aur::{
-    AurError, AurFetchedFiles, AurPackageInfo, CachedAurRevision, build_aur_client,
-    fetch_aur_package_files, fetch_aur_package_info, save_cached_revision,
+    AurError, AurFetchedFiles, AurPackageInfo, CachedAurRevision, save_cached_revision,
 };
 use auditor_core::model::{AuditMode, AuditReport, Decision, Finding};
 use thiserror::Error;
@@ -356,42 +355,6 @@ pub fn save_approved_aur_revisions(
     }
 
     Ok(saved_count)
-}
-
-/// Fetches and atomically saves approved AUR revisions into cache_root.
-pub async fn persist_approved_aur_revisions(
-    report: &AuditReport,
-    cache_root: &Path,
-) -> Result<usize, AurError> {
-    let approved_versions: BTreeMap<&str, &str> = report
-        .packages
-        .iter()
-        .filter(|pkg| pkg.decision == Decision::Approved)
-        .map(|pkg| (pkg.name.as_str(), pkg.new_version.as_str()))
-        .collect();
-
-    if approved_versions.is_empty() {
-        return Ok(0);
-    }
-
-    let names: Vec<&str> = approved_versions.keys().copied().collect();
-    let client = build_aur_client()?;
-    let infos = fetch_aur_package_info(&client, &names).await?;
-
-    let mut seen_bases: BTreeSet<String> = BTreeSet::new();
-    let mut fetched = Vec::with_capacity(infos.len());
-    for info in infos {
-        if approved_versions.get(info.name.as_str()) != Some(&info.version.as_str()) {
-            continue;
-        }
-        if !seen_bases.insert(info.package_base.clone()) {
-            continue;
-        }
-        let files = fetch_aur_package_files(&client, &info).await?;
-        fetched.push((info, files));
-    }
-
-    save_approved_aur_revisions(cache_root, report, &fetched)
 }
 
 /// Validates that an AUR package name cannot inject flags, paths, or control characters.
@@ -792,6 +755,79 @@ mod tests {
         assert_eq!(
             load_cached_revision(&guard.0, "pending-base").expect("pending lookup succeeds"),
             None
+        );
+    }
+
+    #[test]
+    fn save_approved_aur_revisions_persists_exact_bytes_from_audit_outcome_without_network() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use auditor_core::engines::aur::{AurAuditOutcome, AurInstallScript, load_cached_revision};
+
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-toctou-snapshot-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp cache dir");
+        let guard = Guard(dir);
+
+        let exact_pkgbuild =
+            "# Maintainer: Alice\npkgname=audited-pkg\npkgver=1.0.0\n# exact-audited-bytes\n";
+        let exact_install = "post_install() { echo exact-hook-bytes; }\n";
+
+        let outcome = AurAuditOutcome {
+            report: report(
+                AuditMode::Aur,
+                false,
+                vec![package("audited-pkg", Decision::Approved)],
+            ),
+            snapshots: vec![(
+                AurPackageInfo {
+                    name: "audited-pkg".to_string(),
+                    package_base: "audited-base".to_string(),
+                    version: "1.0.0".to_string(),
+                    maintainer: Some("alice".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: exact_pkgbuild.to_string(),
+                    install_script: Some(AurInstallScript {
+                        filename: "audited-pkg.install".to_string(),
+                        content: exact_install.to_string(),
+                    }),
+                },
+            )],
+        };
+
+        // Synchronous call with no Tokio runtime or HTTP client proves zero network re-fetch.
+        let saved = save_approved_aur_revisions(&guard.0, &outcome.report, &outcome.snapshots)
+            .expect("snapshot cache write should succeed offline");
+        assert_eq!(saved, 1);
+
+        let loaded = load_cached_revision(&guard.0, "audited-base")
+            .expect("cache should load")
+            .expect("audited-base must exist");
+        assert_eq!(loaded.files.pkgbuild, exact_pkgbuild);
+        assert_eq!(
+            loaded
+                .files
+                .install_script
+                .as_ref()
+                .map(|s| s.content.as_str()),
+            Some(exact_install)
         );
     }
 }

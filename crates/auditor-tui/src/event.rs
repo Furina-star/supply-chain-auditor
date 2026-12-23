@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use auditor_core::engines::aur::{AurFetchedFiles, AurPackageInfo};
 use auditor_core::model::AuditReport;
 use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
 use tokio::sync::mpsc;
@@ -18,7 +19,10 @@ pub enum AppEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize,
-    AuditComplete(Box<AuditReport>),
+    AuditComplete {
+        report: Box<AuditReport>,
+        aur_snapshots: Vec<(AurPackageInfo, AurFetchedFiles)>,
+    },
     AuditFailed(String),
 }
 
