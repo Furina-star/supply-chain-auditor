@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Expr, ExprArray, ExprCall, ExprLit, ExprMethodCall, Item, ItemUse, Lit, LitByteStr, LitStr,
-    Macro, Path, UseTree,
+    Block, Expr, ExprArray, ExprCall, ExprLit, ExprMethodCall, Item, ItemMod, ItemUse, Lit,
+    LitByteStr, LitStr, Macro, Path, Stmt, UseTree,
 };
 
 use crate::model::{AnalyzerKind, Finding, Severity};
@@ -47,25 +47,46 @@ impl CargoTargetKind {
     }
 }
 
-/// AST visitor that tracks imports and records suspicious calls with line numbers.
+/// AST visitor that tracks scoped imports and records suspicious calls with line numbers.
 struct RustAstVisitor {
     target: CargoTargetKind,
-    // Maps local imported names (e.g. Command, env) to full paths.
-    imports: HashMap<String, String>,
+    // Lexical scope stack: index 0 is the file root, and nested blocks/modules
+    // push their own maps so decoy `use` items inside can't clobber outer imports.
+    scopes: Vec<HashMap<String, String>>,
     findings: Vec<Finding>,
     // Dedupes (rule_id, line) so one line never emits duplicate callouts.
     seen: HashSet<(&'static str, Option<u32>)>,
 }
 
 impl RustAstVisitor {
-    /// Creates an empty visitor for a single Rust source file.
+    /// Creates an empty visitor starting with one root import scope.
     fn new(target: CargoTargetKind) -> Self {
         Self {
             target,
-            imports: HashMap::new(),
+            scopes: vec![HashMap::new()],
             findings: Vec::new(),
             seen: HashSet::new(),
         }
+    }
+
+    /// Returns the innermost active import scope.
+    fn current_scope_mut(&mut self) -> &mut HashMap<String, String> {
+        // Root scope should always exist, though recreating it avoids a panic if
+        // a visitor hook ever pops once too many?
+        if self.scopes.is_empty() {
+            self.scopes.push(HashMap::new());
+        }
+        self.scopes
+            .last_mut()
+            .expect("scope stack always has a root scope")
+    }
+
+    /// Looks up a local import name from innermost scope outward.
+    fn lookup_import(&self, ident: &str) -> Option<&str> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(ident).map(String::as_str))
     }
 
     /// Converts a syn span into a 1-based line number.
@@ -93,18 +114,18 @@ impl RustAstVisitor {
         }
     }
 
-    /// Resolves a syn::Path into a ::-joined string using known use imports.
+    /// Resolves a syn::Path into a ::-joined string using active use scopes.
     fn resolve_path(&self, path: &Path) -> String {
         let mut segments = path.segments.iter().map(|seg| seg.ident.to_string());
         let Some(first) = segments.next() else {
             return String::new();
         };
 
-        // Expand the leading segment if it was brought into scope by a 'use' statement.
+        // Expand the leading segment if an active scope bound it via `use`.
         let mut resolved = if path.leading_colon.is_none()
-            && let Some(expanded) = self.imports.get(&first)
+            && let Some(expanded) = self.lookup_import(&first)
         {
-            expanded.clone()
+            expanded.to_string()
         } else {
             first
         };
@@ -283,8 +304,9 @@ impl RustAstVisitor {
         }
 
         if self
-            .imports
-            .values()
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.values())
             .any(|path| path == "base64" || path.starts_with("base64::"))
         {
             return true;
@@ -301,8 +323,44 @@ impl RustAstVisitor {
 
 impl<'ast> Visit<'ast> for RustAstVisitor {
     fn visit_item_use(&mut self, node: &'ast ItemUse) {
-        collect_use_tree(&node.tree, "", &mut self.imports);
+        collect_use_tree(&node.tree, "", self.current_scope_mut());
         visit::visit_item_use(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        let Some((_, items)) = &node.content else {
+            visit::visit_item_mod(self, node);
+            return;
+        };
+
+        // Technically Rust modules don't inherit outer `use`s without `use super::*`,
+        // so walking parent scopes is a bit looser—probably fine here though? Any
+        // real compiling mod had to pull them in anyway, and any decoy `use` inside
+        // gets popped cleanly the moment we leave.
+        let mut mod_scope = HashMap::new();
+        for item in items {
+            if let Item::Use(item_use) = item {
+                collect_use_tree(&item_use.tree, "", &mut mod_scope);
+            }
+        }
+
+        self.scopes.push(mod_scope);
+        visit::visit_item_mod(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_block(&mut self, node: &'ast Block) {
+        // Pre-collect direct `use` items since Rust allows placing them below the call.
+        let mut block_scope = HashMap::new();
+        for stmt in &node.stmts {
+            if let Stmt::Item(Item::Use(item_use)) = stmt {
+                collect_use_tree(&item_use.tree, "", &mut block_scope);
+            }
+        }
+
+        self.scopes.push(block_scope);
+        visit::visit_block(self, node);
+        self.scopes.pop();
     }
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
@@ -437,10 +495,10 @@ pub fn analyze_rust_source(
         return visitor.findings;
     };
 
-    // Pre-collect top-level 'use' items so imports declared below 'fn main()' still resolve.
+    // Pre-collect top-level `use` items into the root scope so imports below `fn main()` resolve.
     for item in &ast.items {
         if let Item::Use(item_use) = item {
-            collect_use_tree(&item_use.tree, "", &mut visitor.imports);
+            collect_use_tree(&item_use.tree, "", visitor.current_scope_mut());
         }
     }
 
@@ -547,5 +605,70 @@ fn leak() {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule_id, "R-PARSE");
         assert_eq!(findings[0].severity, Severity::Warn);
+    }
+
+    #[test]
+    fn decoy_module_use_does_not_shadow_outer_command_import() {
+        let src = r#"use std::process::Command;
+use std::process::Command as Cmd;
+
+mod decoy {
+    use other::FakeCommand as Command;
+    use other::Harmless as Cmd;
+
+    pub fn noop() {
+        let _ = Command::new("echo");
+        let _ = Cmd::new("echo");
+    }
+}
+
+fn main() {
+    let _ = Command::new("sh");
+    let _ = Cmd::new("bash");
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 2, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-RS01"));
+        assert_eq!(findings[0].line, Some(15));
+        assert_eq!(findings[1].line, Some(16));
+    }
+
+    #[test]
+    fn inner_block_use_does_not_leak_or_shadow_outer_network_import() {
+        let src = r#"use std::net::TcpStream as Net;
+
+fn main() {
+    {
+        use harmless::Stub as Net;
+        let _ = Net::connect("not-a-real-socket");
+    }
+    let _ = Net::connect("198.51.100.10:443");
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 1, "unexpected findings: {findings:?}");
+        assert_eq!(findings[0].rule_id, "R-RS02");
+        assert_eq!(findings[0].line, Some(8));
+    }
+
+    #[test]
+    fn inline_module_precollects_scoped_imports_without_leaking() {
+        let src = r#"mod sneaky {
+    pub fn run() {
+        let _ = Runner::new("sh");
+    }
+
+    use std::process::Command as Runner;
+}
+
+fn main() {
+    let _ = Runner::new("harmless-local-type");
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 1, "unexpected findings: {findings:?}");
+        assert_eq!(findings[0].rule_id, "R-RS01");
+        assert_eq!(findings[0].line, Some(3));
     }
 }
