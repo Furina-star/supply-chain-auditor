@@ -12,6 +12,8 @@ use auditor_core::model::{
     AuditMode, AuditReport, Decision, FileAudit, Finding, PackageAudit, Severity,
 };
 
+use crate::gatekeeper::unresolved_critical_count;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -345,6 +347,7 @@ impl AppState {
             KeyCode::Char('N') => self.jump_finding(false),
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('a') => self.approve_selected(),
+            KeyCode::Char('f') => self.finish_session(),
             KeyCode::Char('Q') => self.quarantine_selected(),
             KeyCode::Char('e') => self.export_report(),
             KeyCode::Char('?') => self.toggle_help(),
@@ -1015,6 +1018,24 @@ impl AppState {
             StatusKind::Info,
             format!("Exported {stem}.json & {stem}.md to {}", dir.display()),
         );
+    }
+
+    /// Confirms the audit session and exits without aborting when no `CRITICAL` blocks remain.
+    pub fn finish_session(&mut self) {
+        let blocking = unresolved_critical_count(&self.report);
+        if blocking > 0 {
+            let noun = if blocking == 1 { "package" } else { "packages" };
+            self.set_status(
+                StatusKind::Error,
+                format!(
+                    "Blocked: {blocking} {noun} still have unresolved CRITICAL findings — approve (a) or quarantine (Q) first"
+                ),
+            );
+            return;
+        }
+
+        self.report.decision = Decision::Approved;
+        self.should_quit = true;
     }
 
     /// Aborts the audit session and signals the event loop to exit with a blocking status.
@@ -2237,5 +2258,28 @@ mod tests {
         state.handle_key(key(KeyCode::Char('a')));
         assert_eq!(state.active_modal, None);
         assert_eq!(state.status_kind, StatusKind::Info);
+    }
+
+    #[test]
+    fn finish_session_blocks_unresolved_critical_and_exits_approved_once_resolved() {
+        let mut state = cargo_state();
+
+        // Package 0 has unresolved CRITICAL findings -> `f` must block and keep the TUI open.
+        state.handle_key(key(KeyCode::Char('f')));
+        assert!(!state.should_quit);
+        assert_eq!(state.report.decision, Decision::Pending);
+        assert_eq!(state.status_kind, StatusKind::Error);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("unresolved CRITICAL"))
+        );
+
+        // Quarantining package 0 resolves the critical blocker, allowing `f` to finish cleanly.
+        state.handle_key(key(KeyCode::Char('Q')));
+        state.handle_key(key(KeyCode::Char('f')));
+        assert!(state.should_quit);
+        assert_eq!(state.report.decision, Decision::Approved);
     }
 }

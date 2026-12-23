@@ -31,23 +31,25 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         push_hint(&mut spans, "/", "Edit", theme.accent, theme);
         push_hint(&mut spans, "Esc", "Clear", theme.warn, theme);
         push_hint(&mut spans, "j/k", "Move", theme.accent, theme);
-        push_hint(&mut spans, "Tab", "Pane", theme.accent, theme);
         push_hint(&mut spans, "a", "Approve", theme.clean, theme);
+        push_hint(&mut spans, "f", "Finish", theme.clean, theme);
         push_hint(&mut spans, "Q", "Quarantine", theme.warn, theme);
     } else {
         push_hint(&mut spans, "j/k", "Move", theme.accent, theme);
         push_hint(&mut spans, "Tab", "Pane", theme.accent, theme);
 
         // Show extra navigation hints only when horizontal space avoids clipping.
-        if area.width >= 102 {
+        if area.width >= 114 {
             push_hint(&mut spans, "Enter", "Toggle", theme.accent, theme);
         }
-
-        push_hint(&mut spans, "n/N", "Finding", theme.accent, theme);
-        if area.width >= 88 {
+        if area.width >= 90 {
+            push_hint(&mut spans, "n/N", "Finding", theme.accent, theme);
+        }
+        if area.width >= 100 {
             push_hint(&mut spans, "/", "Filter", theme.accent, theme);
         }
         push_hint(&mut spans, "a", "Approve", theme.clean, theme);
+        push_hint(&mut spans, "f", "Finish", theme.clean, theme);
         push_hint(&mut spans, "x", "Abort", theme.crit, theme);
         push_hint(&mut spans, "Q", "Quarantine", theme.warn, theme);
         push_hint(&mut spans, "?", "Help", theme.accent, theme);

@@ -1,12 +1,17 @@
 //! Safe gatekeeper command builders and dry-run previews for Cargo and AUR approvals.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use auditor_core::config::AurHelper;
-use auditor_core::model::{AuditMode, AuditReport, Decision};
+use auditor_core::engines::aur::{
+    AurError, AurFetchedFiles, AurPackageInfo, CachedAurRevision, build_aur_client,
+    fetch_aur_package_files, fetch_aur_package_info, save_cached_revision,
+};
+use auditor_core::model::{AuditMode, AuditReport, Decision, Finding};
 use thiserror::Error;
 
 /// Errors returned while constructing post-audit gatekeeper commands.
@@ -17,6 +22,12 @@ pub enum GatekeeperError {
 
     #[error("Refusing to pass unsafe package name '{0}' to AUR helper")]
     UnsafePackageName(String),
+
+    #[error("Failed to launch `{program}`: {message}")]
+    SpawnFailed { program: String, message: String },
+
+    #[error("Command `{command}` failed with {status}")]
+    CommandFailed { command: String, status: String },
 }
 
 /// Cargo subcommand executed when approving a Cargo audit.
@@ -56,7 +67,6 @@ impl GatekeeperCommand {
     }
 
     /// Converts this spec into a Command ready for execution.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn to_std_command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
@@ -250,6 +260,138 @@ where
     } else {
         Ok(GatekeeperPlan::Execute(commands))
     }
+}
+
+/// Number of packages with CRITICAL findings that remain unresolved.
+pub fn unresolved_critical_count(report: &AuditReport) -> usize {
+    report
+        .packages
+        .iter()
+        .filter(|pkg| {
+            !matches!(pkg.decision, Decision::Approved | Decision::Quarantined)
+                && pkg.all_findings().any(Finding::blocks_auto_approve)
+        })
+        .count()
+}
+
+/// True when any package with CRITICAL findings remains unapproved and unquarantined.
+pub fn has_unresolved_critical(report: &AuditReport) -> bool {
+    unresolved_critical_count(report) > 0
+}
+
+/// Runs one GatekeeperCommand, optionally discarding child output.
+fn execute_command_inner(command: &GatekeeperCommand, quiet: bool) -> Result<(), GatekeeperError> {
+    let mut cmd = command.to_std_command();
+    if quiet {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let status = cmd.status().map_err(|err| GatekeeperError::SpawnFailed {
+        program: command.program.clone(),
+        message: err.to_string(),
+    })?;
+
+    if !status.success() {
+        let detail = status.code().map_or_else(
+            || "termination by signal".to_string(),
+            |code| format!("exit code {code}"),
+        );
+        return Err(GatekeeperError::CommandFailed {
+            command: command.preview(),
+            status: detail,
+        });
+    }
+
+    Ok(())
+}
+
+/// Runs one GatekeeperCommand inheriting standard terminal I/O.
+pub fn execute_command(command: &GatekeeperCommand) -> Result<(), GatekeeperError> {
+    execute_command_inner(command, false)
+}
+
+/// Runs all planned commands sequentially, stopping at the first failure.
+pub fn execute_commands(commands: &[GatekeeperCommand]) -> Result<(), GatekeeperError> {
+    for command in commands {
+        execute_command(command)?;
+    }
+    Ok(())
+}
+
+/// Atomically caches fetched AUR revisions under cache_root for approved matching versions.
+pub fn save_approved_aur_revisions(
+    cache_root: &Path,
+    report: &AuditReport,
+    fetched: &[(AurPackageInfo, AurFetchedFiles)],
+) -> Result<usize, AurError> {
+    let approved_versions: BTreeMap<&str, &str> = report
+        .packages
+        .iter()
+        .filter(|pkg| pkg.decision == Decision::Approved)
+        .map(|pkg| (pkg.name.as_str(), pkg.new_version.as_str()))
+        .collect();
+
+    if approved_versions.is_empty() {
+        return Ok(0);
+    }
+
+    let mut saved_bases: BTreeSet<&str> = BTreeSet::new();
+    let mut saved_count = 0usize;
+
+    for (info, files) in fetched {
+        // Never cache an upstream revision whose version differs from what the user audited.
+        if approved_versions.get(info.name.as_str()) != Some(&info.version.as_str()) {
+            continue;
+        }
+        if !saved_bases.insert(info.package_base.as_str()) {
+            continue;
+        }
+
+        let revision = CachedAurRevision {
+            version: info.version.clone(),
+            maintainer: info.maintainer.clone(),
+            files: files.clone(),
+        };
+        save_cached_revision(cache_root, &info.package_base, &revision)?;
+        saved_count += 1;
+    }
+
+    Ok(saved_count)
+}
+
+/// Fetches and atomically saves approved AUR revisions into cache_root.
+pub async fn persist_approved_aur_revisions(
+    report: &AuditReport,
+    cache_root: &Path,
+) -> Result<usize, AurError> {
+    let approved_versions: BTreeMap<&str, &str> = report
+        .packages
+        .iter()
+        .filter(|pkg| pkg.decision == Decision::Approved)
+        .map(|pkg| (pkg.name.as_str(), pkg.new_version.as_str()))
+        .collect();
+
+    if approved_versions.is_empty() {
+        return Ok(0);
+    }
+
+    let names: Vec<&str> = approved_versions.keys().copied().collect();
+    let client = build_aur_client()?;
+    let infos = fetch_aur_package_info(&client, &names).await?;
+
+    let mut seen_bases: BTreeSet<String> = BTreeSet::new();
+    let mut fetched = Vec::with_capacity(infos.len());
+    for info in infos {
+        if approved_versions.get(info.name.as_str()) != Some(&info.version.as_str()) {
+            continue;
+        }
+        if !seen_bases.insert(info.package_base.clone()) {
+            continue;
+        }
+        let files = fetch_aur_package_files(&client, &info).await?;
+        fetched.push((info, files));
+    }
+
+    save_approved_aur_revisions(cache_root, report, &fetched)
 }
 
 /// Validates that an AUR package name cannot inject flags, paths, or control characters.
@@ -462,6 +604,194 @@ mod tests {
         assert_eq!(
             live_plan.previews(),
             vec!["cargo build --manifest-path demo/Cargo.toml"]
+        );
+    }
+
+    #[test]
+    fn unresolved_critical_tracks_pending_vs_approved_and_quarantined() {
+        use auditor_core::model::{AnalyzerKind, FileAudit, Severity};
+
+        let crit_pkg = |name: &str, decision: Decision| PackageAudit {
+            name: name.to_string(),
+            old_version: None,
+            new_version: "1.0.0".to_string(),
+            dependency_path: Vec::new(),
+            status_note: None,
+            decision,
+            files: vec![FileAudit {
+                path: "build.rs".to_string(),
+                is_new: true,
+                analyzer: AnalyzerKind::SynAst,
+                hunks: Vec::new(),
+                findings: vec![Finding {
+                    rule_id: "R-RS02".to_string(),
+                    severity: Severity::Critical,
+                    analyzer: AnalyzerKind::SynAst,
+                    line: Some(4),
+                    message: "network call".to_string(),
+                }],
+            }],
+        };
+
+        let pending = report(
+            AuditMode::Cargo,
+            false,
+            vec![crit_pkg("evil-a", Decision::Pending)],
+        );
+        assert_eq!(unresolved_critical_count(&pending), 1);
+        assert!(has_unresolved_critical(&pending));
+
+        let resolved = report(
+            AuditMode::Cargo,
+            false,
+            vec![
+                crit_pkg("evil-a", Decision::Approved),
+                crit_pkg("evil-b", Decision::Quarantined),
+            ],
+        );
+        assert_eq!(unresolved_critical_count(&resolved), 0);
+        assert!(!has_unresolved_critical(&resolved));
+    }
+
+    // Runs commands with silenced stdio so expected failures stay out of test output.
+    fn execute_commands_quiet(commands: &[GatekeeperCommand]) -> Result<(), GatekeeperError> {
+        for command in commands {
+            execute_command_inner(command, true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn execute_commands_handles_success_failure_and_missing_binary() {
+        assert_eq!(execute_commands(&[]), Ok(()));
+
+        let ok_cmd = GatekeeperCommand {
+            program: "cargo".to_string(),
+            args: vec!["--version".to_string()],
+        };
+        assert_eq!(execute_commands_quiet(&[ok_cmd]), Ok(()));
+
+        let fail_cmd = GatekeeperCommand {
+            program: "cargo".to_string(),
+            args: vec!["--definitely-invalid-flag-xyz".to_string()],
+        };
+        assert!(matches!(
+            execute_commands_quiet(&[fail_cmd]),
+            Err(GatekeeperError::CommandFailed { .. })
+        ));
+
+        let missing_cmd = GatekeeperCommand {
+            program: "__supply_chain_auditor_missing_binary__".to_string(),
+            args: Vec::new(),
+        };
+        assert!(matches!(
+            execute_commands_quiet(&[missing_cmd]),
+            Err(GatekeeperError::SpawnFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn save_approved_aur_revisions_caches_matching_approved_and_skips_mismatched() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use auditor_core::engines::aur::{AurInstallScript, load_cached_revision};
+
+        // RAII temp dir guard so cache test artifacts always clean up.
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "supply-chain-auditor-gatekeeper-cache-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp cache dir");
+        let guard = Guard(dir);
+
+        let audit = report(
+            AuditMode::Aur,
+            false,
+            vec![
+                package("approved-pkg", Decision::Approved),
+                package("stale-pkg", Decision::Approved),
+                package("pending-pkg", Decision::Pending),
+            ],
+        );
+
+        let fetched = vec![
+            (
+                AurPackageInfo {
+                    name: "approved-pkg".to_string(),
+                    package_base: "approved-base".to_string(),
+                    version: "1.0.0".to_string(),
+                    maintainer: Some("alice".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: "pkgname=approved-pkg\npkgver=1.0.0\n".to_string(),
+                    install_script: Some(AurInstallScript {
+                        filename: "approved.install".to_string(),
+                        content: "post_install() { :; }\n".to_string(),
+                    }),
+                },
+            ),
+            (
+                AurPackageInfo {
+                    name: "stale-pkg".to_string(),
+                    package_base: "stale-base".to_string(),
+                    version: "2.0.0".to_string(),
+                    maintainer: Some("bob".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: "pkgname=stale-pkg\npkgver=2.0.0\n".to_string(),
+                    install_script: None,
+                },
+            ),
+            (
+                AurPackageInfo {
+                    name: "pending-pkg".to_string(),
+                    package_base: "pending-base".to_string(),
+                    version: "1.0.0".to_string(),
+                    maintainer: Some("carol".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: "pkgname=pending-pkg\npkgver=1.0.0\n".to_string(),
+                    install_script: None,
+                },
+            ),
+        ];
+
+        let saved = save_approved_aur_revisions(&guard.0, &audit, &fetched)
+            .expect("approved revisions save atomically");
+        assert_eq!(saved, 1);
+
+        let loaded = load_cached_revision(&guard.0, "approved-base")
+            .expect("cache reads back")
+            .expect("approved-base should be cached");
+        assert_eq!(loaded.version, "1.0.0");
+        assert_eq!(loaded.maintainer.as_deref(), Some("alice"));
+        assert!(loaded.files.install_script.is_some());
+
+        assert_eq!(
+            load_cached_revision(&guard.0, "stale-base").expect("stale lookup succeeds"),
+            None
+        );
+        assert_eq!(
+            load_cached_revision(&guard.0, "pending-base").expect("pending lookup succeeds"),
+            None
         );
     }
 }

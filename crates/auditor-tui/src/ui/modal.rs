@@ -15,8 +15,8 @@ use crate::ui::{badge_text_style, sanitize_terminal_text};
 // Outer width target for the Help & Rule Legend modal.
 const HELP_MAX_WIDTH: u16 = 82;
 
-// Outer height target for the Help & Rule Legend modal.
-const HELP_MAX_HEIGHT: u16 = 21;
+/// Outer height target for the Help & Rule Legend modal.
+const HELP_MAX_HEIGHT: u16 = 22;
 
 // Outer width target for the Critical Override confirmation modal.
 const CONFIRM_MAX_WIDTH: u16 = 70;
@@ -54,30 +54,36 @@ const HELP_KEYS: &[HelpKeyPair] = &[
     HelpKeyPair {
         left_key: "Enter/Space",
         left_desc: "Expand / collapse",
-        right_key: "x / Esc",
-        right_desc: "Abort & exit non-zero",
+        right_key: "f",
+        right_desc: "Finish & run approved",
     },
     HelpKeyPair {
         left_key: "Tab",
         left_desc: "Switch Tree/Diff",
-        right_key: "Q",
-        right_desc: "Quarantine package",
+        right_key: "x / Esc",
+        right_desc: "Abort & exit non-zero",
     },
     HelpKeyPair {
         left_key: "n / N",
         left_desc: "Next/prev finding",
-        right_key: "e",
-        right_desc: "Export JSON & MD logs",
+        right_key: "Q",
+        right_desc: "Quarantine package",
     },
     HelpKeyPair {
         left_key: "/",
         left_desc: "Filter packages",
-        right_key: "?",
-        right_desc: "Toggle help & rules",
+        right_key: "e",
+        right_desc: "Export JSON & MD logs",
     },
     HelpKeyPair {
         left_key: "g/G, PgUp/Dn",
         left_desc: "Top/bot & page",
+        right_key: "?",
+        right_desc: "Toggle help & rules",
+    },
+    HelpKeyPair {
+        left_key: "Ctrl+u / d",
+        left_desc: "Page up / down",
         right_key: "Ctrl+c",
         right_desc: "Abort immediately",
     },

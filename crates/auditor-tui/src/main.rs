@@ -16,7 +16,9 @@ use auditor_core::config::{
     AppConfig, QuarantineList, ThemeSetting, default_data_dir, default_quarantine_path,
     load_config, load_quarantine,
 };
-use auditor_core::engines::aur::{AurAuditOptions, audit_aur, ensure_arch_environment};
+use auditor_core::engines::aur::{
+    AurAuditOptions, audit_aur, default_aur_cache_dir, ensure_arch_environment,
+};
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
 use auditor_core::export::export_report_json;
 use auditor_core::model::{AuditMode, AuditReport, Decision, RiskBand};
@@ -27,7 +29,10 @@ use crossterm::execute;
 use crate::app::{AppState, StatusKind};
 use crate::cli::{AuditTarget, Cli, Command, ThemeChoice};
 use crate::event::{AppEvent, EventHandler};
-use crate::gatekeeper::{CargoAction, GatekeeperPlan, build_plan};
+use crate::gatekeeper::{
+    CargoAction, GatekeeperPlan, build_plan, execute_commands, has_unresolved_critical,
+    persist_approved_aur_revisions,
+};
 use crate::theme::Theme;
 
 const EXIT_ERROR: u8 = 1;
@@ -112,8 +117,18 @@ async fn run(args: &Cli) -> Result<ExitCode> {
                     println!("[dry-run] {preview}");
                 }
             }
-            GatekeeperPlan::Execute(_) => {
-                // Live execution and approved AUR cache persistence are wired next.
+            GatekeeperPlan::Execute(commands) => {
+                for preview in plan.previews() {
+                    println!("Running: {preview}");
+                }
+                execute_commands(commands)?;
+                if final_report.mode == AuditMode::Aur
+                    && let Some(cache_root) = default_aur_cache_dir()
+                    && let Err(err) =
+                        persist_approved_aur_revisions(&final_report, &cache_root).await
+                {
+                    eprintln!("warning: failed to update AUR revision cache: {err}");
+                }
             }
         }
     }
@@ -170,7 +185,7 @@ async fn run_cargo_audit_async(options: CargoAuditOptions) -> Result<AuditReport
 
 /// Maps a finished report to its CLI exit code (0 clean/approved, 2 blocked).
 fn exit_code_for_report(report: &AuditReport) -> ExitCode {
-    if report.decision == Decision::Aborted || report.has_critical() {
+    if report.decision == Decision::Aborted || has_unresolved_critical(report) {
         ExitCode::from(EXIT_BLOCKED)
     } else {
         ExitCode::SUCCESS
@@ -413,5 +428,33 @@ mod tests {
             resolve_theme_choice(None, ThemeSetting::Default),
             ThemeChoice::Default
         );
+    }
+
+    #[test]
+    fn exit_code_is_success_when_critical_packages_are_resolved_and_finished() {
+        let mut report = empty_report(AuditMode::Aur, "audit aur".to_string(), false);
+        report.decision = Decision::Approved;
+        report.packages.push(PackageAudit {
+            name: "overridden-pkg".to_string(),
+            old_version: None,
+            new_version: "1.0.0-1".to_string(),
+            dependency_path: Vec::new(),
+            status_note: None,
+            decision: Decision::Approved,
+            files: vec![FileAudit {
+                path: "PKGBUILD".to_string(),
+                is_new: true,
+                analyzer: AnalyzerKind::TreeSitterBash,
+                hunks: Vec::new(),
+                findings: vec![Finding {
+                    rule_id: "R-SH01".to_string(),
+                    severity: Severity::Critical,
+                    analyzer: AnalyzerKind::TreeSitterBash,
+                    line: Some(8),
+                    message: "Remote piped execution".to_string(),
+                }],
+            }],
+        });
+        assert_eq!(exit_code_for_report(&report), ExitCode::SUCCESS);
     }
 }
