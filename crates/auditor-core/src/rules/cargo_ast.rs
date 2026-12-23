@@ -418,7 +418,7 @@ impl RustAstVisitor {
         // Only match receivers that trace back to `base64` rather than flagging
         // every `.decode()` in the file just because `base64::Engine` is imported.
         // Still won't catch `let e = STANDARD; e.decode(...)` without tracking locals.
-        // Probably—way better than noisy false positives.
+        // Probably-way better than noisy false positives.
         match receiver {
             Expr::Path(expr_path) => {
                 let resolved = self.resolve_path(&expr_path.path);
