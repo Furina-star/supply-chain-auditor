@@ -38,6 +38,19 @@ const SENSITIVE_PATH_MARKERS: &[&str] = &[
     ".kube/config",
 ];
 
+// Known engine constants exported by `base64::prelude` and `base64::engine::general_purpose`.
+const BASE64_ENGINE_CONSTANTS: &[&str] = &[
+    "STANDARD",
+    "STANDARD_NO_PAD",
+    "URL_SAFE",
+    "URL_SAFE_NO_PAD",
+    "NO_PAD",
+    "BASE64_STANDARD",
+    "BASE64_STANDARD_NO_PAD",
+    "BASE64_URL_SAFE",
+    "BASE64_URL_SAFE_NO_PAD",
+];
+
 /// Kind of executable Rust source file inspected in Cargo mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CargoTargetKind {
@@ -373,7 +386,17 @@ impl RustAstVisitor {
         }
     }
 
-    /// True when a .decode*() method call looks like the base64 crate.
+    /// True when any active scope glob-imports from the `base64` crate.
+    fn has_base64_glob_import(&self) -> bool {
+        self.scopes.iter().any(|scope| {
+            scope
+                .globs
+                .iter()
+                .any(|prefix| prefix == "base64" || prefix.starts_with("base64::"))
+        })
+    }
+
+    /// True when a `.decode*()` method call targets a `base64` engine receiver.
     fn is_base64_decode_method(&self, node: &ExprMethodCall) -> bool {
         if !(node.method == "decode"
             || node.method == "decode_slice"
@@ -382,21 +405,41 @@ impl RustAstVisitor {
             return false;
         }
 
-        if self
-            .scopes
-            .iter()
-            .flat_map(|scope| scope.aliases.values())
-            .any(|path| path == "base64" || path.starts_with("base64::"))
-        {
-            return true;
+        let mut receiver = node.receiver.as_ref();
+        loop {
+            match receiver {
+                Expr::Paren(paren) => receiver = paren.expr.as_ref(),
+                Expr::Group(group) => receiver = group.expr.as_ref(),
+                Expr::Reference(reference) => receiver = reference.expr.as_ref(),
+                _ => break,
+            }
         }
 
-        if let Expr::Path(expr_path) = node.receiver.as_ref() {
-            let resolved = self.resolve_path(&expr_path.path);
-            return resolved.starts_with("base64::");
+        // Only match receivers that trace back to `base64` rather than flagging
+        // every `.decode()` in the file just because `base64::Engine` is imported.
+        // Still won't catch `let e = STANDARD; e.decode(...)` without tracking locals.
+        // Probably—way better than noisy false positives.
+        match receiver {
+            Expr::Path(expr_path) => {
+                let resolved = self.resolve_path(&expr_path.path);
+                if resolved == "base64" || resolved.starts_with("base64::") {
+                    return true;
+                }
+                self.has_base64_glob_import()
+                    && BASE64_ENGINE_CONSTANTS.contains(&resolved.as_str())
+            }
+            Expr::Call(expr_call) => {
+                let Expr::Path(func_path) = expr_call.func.as_ref() else {
+                    return false;
+                };
+                let resolved = self.resolve_path(&func_path.path);
+                if resolved.starts_with("base64::") {
+                    return true;
+                }
+                self.has_base64_glob_import() && resolved.starts_with("GeneralPurpose::")
+            }
+            _ => false,
         }
-
-        false
     }
 
     /// Joins raw identifier segments with `::` and expands the leading segment from active scopes.
@@ -1082,5 +1125,43 @@ fn main() {
         assert_eq!(findings[1].line, Some(3));
         assert_eq!(findings[2].line, Some(4));
         assert_eq!(findings[3].line, Some(6));
+    }
+
+    #[test]
+    fn ignores_unrelated_decode_methods_even_when_base64_engine_trait_is_imported() {
+        let src = r#"use base64::Engine;
+
+fn main() {
+    let _ = my_codec.decode(b"hello");
+    let _ = proto_buf.decode_slice(b"hello");
+    let _ = url_reader.decode_vec(b"hello");
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn detects_base64_engine_method_receivers_and_glob_constants() {
+        let src = r#"use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::GeneralPurpose;
+
+fn main() {
+    let _ = (&B64).decode("Y3VybA==");
+    let _ = GeneralPurpose::new(&alpha, pad).decode("Y3VybA==");
+    {
+        use base64::prelude::*;
+        let _ = BASE64_STANDARD.decode("Y3VybA==");
+    }
+    let _ = BASE64_STANDARD.decode("not-in-glob-scope");
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 3, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-RS03"));
+        assert!(findings.iter().all(|f| f.severity == Severity::High));
+        assert_eq!(findings[0].line, Some(5));
+        assert_eq!(findings[1].line, Some(6));
+        assert_eq!(findings[2].line, Some(9));
     }
 }
