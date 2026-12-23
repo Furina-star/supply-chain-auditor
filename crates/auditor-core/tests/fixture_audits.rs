@@ -166,6 +166,7 @@ fn malicious_cargo_crate_fixture_triggers_ast_custom_rules_scoring_and_export() 
         dependency_path: vec!["my-app".to_string(), "hyper-util".to_string()],
         has_build_script: true,
         is_proc_macro: false,
+        ..Default::default()
     };
 
     let audited = audit_crate_files(

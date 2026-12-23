@@ -99,13 +99,15 @@ pub struct CrateDelta {
     pub new_version: String,
 }
 
-/// Dependency graph metadata for a single (name, version) crate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Dependency graph metadata extracted for a single `(name, version)` crate.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CrateGraphInfo {
     // Shortest chain from a workspace member to this crate, excluding the crate itself.
     pub dependency_path: Vec<String>,
     pub has_build_script: bool,
     pub is_proc_macro: bool,
+    pub build_script_path: Option<String>,
+    pub proc_macro_path: Option<String>,
 }
 
 /// Parses a Cargo.lock string into its locked package entries.
@@ -176,6 +178,31 @@ pub fn compute_lockfile_deltas(
     deltas
 }
 
+/// Normalizes a crate-relative path to forward slashes and rejects traversal or absolute paths.
+fn normalize_crate_relative_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(segment) => parts.push(segment.to_string_lossy()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Resolves a cargo_metadata target src_path into a safe crate-relative POSIX path.
+fn resolve_target_rel_path(manifest_dir: Option<&Path>, src_path: &Path) -> Option<String> {
+    let rel = if src_path.is_relative() {
+        src_path
+    } else {
+        src_path.strip_prefix(manifest_dir?).ok()?
+    };
+
+    normalize_crate_relative_path(rel)
+}
+
 /// Extracts transitive parent chains and build/proc-macro flags from cargo metadata.
 pub fn extract_graph_info(metadata: &Metadata) -> HashMap<(String, String), CrateGraphInfo> {
     let pkg_by_id: HashMap<&PackageId, &Package> =
@@ -223,14 +250,26 @@ pub fn extract_graph_info(metadata: &Metadata) -> HashMap<(String, String), Crat
         }
         chain.reverse();
 
-        let has_build_script = pkg
+        let manifest_dir = pkg.manifest_path.parent().map(|dir| dir.as_std_path());
+        let build_target = pkg
             .targets
             .iter()
-            .any(|target| target.kind.contains(&TargetKind::CustomBuild));
-        let is_proc_macro = pkg
+            .find(|target| target.kind.contains(&TargetKind::CustomBuild));
+        let has_build_script = build_target.is_some();
+        let build_script_path = build_target.map(|target| {
+            resolve_target_rel_path(manifest_dir, target.src_path.as_std_path())
+                .unwrap_or_else(|| "build.rs".to_string())
+        });
+
+        let proc_macro_target = pkg
             .targets
             .iter()
-            .any(|target| target.kind.contains(&TargetKind::ProcMacro));
+            .find(|target| target.kind.contains(&TargetKind::ProcMacro));
+        let is_proc_macro = proc_macro_target.is_some();
+        let proc_macro_path = proc_macro_target.map(|target| {
+            resolve_target_rel_path(manifest_dir, target.src_path.as_std_path())
+                .unwrap_or_else(|| "src/lib.rs".to_string())
+        });
 
         info_map.insert(
             (pkg.name.to_string(), pkg.version.to_string()),
@@ -238,6 +277,8 @@ pub fn extract_graph_info(metadata: &Metadata) -> HashMap<(String, String), Crat
                 dependency_path: chain,
                 has_build_script,
                 is_proc_macro,
+                build_script_path,
+                proc_macro_path,
             },
         );
     }
@@ -252,6 +293,8 @@ const MAX_INSPECTED_FILE_BYTES: u64 = 2 * 1024 * 1024;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ExtractedCrateFiles {
     pub cargo_toml: Option<String>,
+    pub build_script_path: Option<String>,
+    /// Contents of the crate's `build.rs`, if present.
     pub build_rs: Option<String>,
     // Sorted (relative_path, content) under src/, populated only for proc-macro crates.
     pub proc_macro_sources: Vec<(String, String)>,
@@ -355,10 +398,62 @@ fn strip_archive_root(path: &Path) -> Option<String> {
     Some(parts[1..].join("/"))
 }
 
-/// Streams audit-relevant files from a gzipped .crate reader with a per-file byte limit.
+/// Crate-relative target paths telling the archive extractor which files to inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrateExtractTargets<'a> {
+    pub build_script_path: Option<&'a str>,
+    pub proc_macro_path: Option<&'a str>,
+}
+
+impl<'a> CrateExtractTargets<'a> {
+    /// Default target paths matching Cargo's standard build.rs and src/lib.rs layout.
+    pub fn standard(include_proc_macro_sources: bool) -> Self {
+        Self {
+            build_script_path: Some("build.rs"),
+            proc_macro_path: include_proc_macro_sources.then_some("src/lib.rs"),
+        }
+    }
+
+    /// Derives extraction targets from resolved CrateGraphInfo, falling back to defaults.
+    pub fn from_graph_info(info: Option<&'a CrateGraphInfo>) -> Self {
+        match info {
+            Some(info) => Self {
+                build_script_path: info
+                    .build_script_path
+                    .as_deref()
+                    .or_else(|| info.has_build_script.then_some("build.rs")),
+                proc_macro_path: info
+                    .proc_macro_path
+                    .as_deref()
+                    .or_else(|| info.is_proc_macro.then_some("src/lib.rs")),
+            },
+            None => Self::standard(false),
+        }
+    }
+}
+
+/// Matches .rs files under the proc-macro target's directory without allocating a prefix string.
+fn matches_proc_macro_source(rel_path: &str, proc_macro_entry: &str) -> bool {
+    if !rel_path.ends_with(".rs") {
+        return false;
+    }
+    if rel_path == proc_macro_entry {
+        return true;
+    }
+    match proc_macro_entry.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => {
+            // Require a `/` boundary so `macros/` never matches `macros_other/`.
+            rel_path.starts_with(dir) && rel_path.as_bytes().get(dir.len()) == Some(&b'/')
+        }
+        // Root-level `[lib] path = "lib.rs"` can load sibling modules from anywhere in the crate.
+        _ => true,
+    }
+}
+
+/// Streams audit-relevant files from a gzipped `.crate` reader with an explicit per-file byte limit.
 fn extract_crate_files_from_reader_with_limit<R: Read>(
     reader: R,
-    include_proc_macro_sources: bool,
+    targets: CrateExtractTargets<'_>,
     max_bytes: u64,
 ) -> std::io::Result<ExtractedCrateFiles> {
     let decoder = GzDecoder::new(reader);
@@ -381,9 +476,11 @@ fn extract_crate_files_from_reader_with_limit<R: Read>(
         };
 
         let is_cargo_toml = rel_path == "Cargo.toml";
-        let is_build_rs = rel_path == "build.rs";
-        let is_proc_macro_rs =
-            include_proc_macro_sources && rel_path.starts_with("src/") && rel_path.ends_with(".rs");
+        let is_build_rs = targets.build_script_path == Some(rel_path.as_str());
+        let is_proc_macro_rs = !is_build_rs
+            && targets
+                .proc_macro_path
+                .is_some_and(|entry| matches_proc_macro_source(&rel_path, entry));
 
         if !(is_cargo_toml || is_build_rs || is_proc_macro_rs) {
             continue;
@@ -403,6 +500,7 @@ fn extract_crate_files_from_reader_with_limit<R: Read>(
         if is_cargo_toml {
             extracted.cargo_toml = Some(content);
         } else if is_build_rs {
+            extracted.build_script_path = Some(rel_path);
             extracted.build_rs = Some(content);
         } else {
             extracted.proc_macro_sources.push((rel_path, content));
@@ -418,16 +516,41 @@ fn extract_crate_files_from_reader_with_limit<R: Read>(
     Ok(extracted)
 }
 
+/// Streams audit-relevant files matching targets from a gzipped .crate reader into memory.
+pub fn extract_crate_files_from_reader_with_targets<R: Read>(
+    reader: R,
+    targets: CrateExtractTargets<'_>,
+) -> std::io::Result<ExtractedCrateFiles> {
+    extract_crate_files_from_reader_with_limit(reader, targets, MAX_INSPECTED_FILE_BYTES)
+}
+
 /// Streams only audit-relevant files from a gzipped .crate reader into memory.
 pub fn extract_crate_files_from_reader<R: Read>(
     reader: R,
     include_proc_macro_sources: bool,
 ) -> std::io::Result<ExtractedCrateFiles> {
-    extract_crate_files_from_reader_with_limit(
+    extract_crate_files_from_reader_with_targets(
         reader,
-        include_proc_macro_sources,
-        MAX_INSPECTED_FILE_BYTES,
+        CrateExtractTargets::standard(include_proc_macro_sources),
     )
+}
+
+/// Opens a cached .crate file from disk and streams files matching targets into memory.
+pub fn extract_crate_files_with_targets(
+    archive_path: &Path,
+    targets: CrateExtractTargets<'_>,
+) -> Result<ExtractedCrateFiles, CargoAuditError> {
+    let file = File::open(archive_path).map_err(|source| CargoAuditError::Io {
+        path: archive_path.to_path_buf(),
+        source,
+    })?;
+
+    extract_crate_files_from_reader_with_targets(file, targets).map_err(|source| {
+        CargoAuditError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        }
+    })
 }
 
 /// Opens a cached .crate file from disk and streams audit-relevant files into memory.
@@ -435,17 +558,10 @@ pub fn extract_crate_files(
     archive_path: &Path,
     include_proc_macro_sources: bool,
 ) -> Result<ExtractedCrateFiles, CargoAuditError> {
-    let file = File::open(archive_path).map_err(|source| CargoAuditError::Io {
-        path: archive_path.to_path_buf(),
-        source,
-    })?;
-
-    extract_crate_files_from_reader(file, include_proc_macro_sources).map_err(|source| {
-        CargoAuditError::Io {
-            path: archive_path.to_path_buf(),
-            source,
-        }
-    })
+    extract_crate_files_with_targets(
+        archive_path,
+        CrateExtractTargets::standard(include_proc_macro_sources),
+    )
 }
 
 /// Audits extracted files for one crate, returning diffs and AST findings.
@@ -465,7 +581,12 @@ pub fn audit_crate_files(
 
     let mut files = Vec::new();
 
-    // Inspect `build.rs` whenever present in the target version.
+    let build_path = new_files
+        .build_script_path
+        .as_deref()
+        .or_else(|| graph_info.and_then(|info| info.build_script_path.as_deref()))
+        .unwrap_or("build.rs");
+
     if let Some(new_build) = new_files.build_rs.as_deref() {
         let old_build = old_files.and_then(|old| old.build_rs.as_deref());
         let is_new_file = old_build.is_none();
@@ -474,15 +595,15 @@ pub fn audit_crate_files(
         let mut findings =
             analyze_rust_source(new_build, CargoTargetKind::BuildScript, flag_new_in_delta);
         findings.extend(custom_rules.scan(new_build, AuditMode::Cargo));
-        if new_files.is_truncated("build.rs") {
-            findings.push(truncation_finding("build.rs"));
+        if new_files.is_truncated(build_path) {
+            findings.push(truncation_finding(build_path));
         }
         findings.sort_by_key(|finding| finding.line.unwrap_or(0));
         let mut hunks = unified_diff(old_build, new_build, DEFAULT_CONTEXT_LINES);
         ensure_finding_hunks(&mut hunks, new_build, &findings, DEFAULT_CONTEXT_LINES);
 
         files.push(FileAudit {
-            path: "build.rs".to_string(),
+            path: build_path.to_string(),
             is_new: is_new_file,
             analyzer: AnalyzerKind::SynAst,
             hunks,
@@ -490,7 +611,11 @@ pub fn audit_crate_files(
         });
     }
 
-    // Inspect all 'src/**/*.rs' files for proc-macro crates, avoiding diff bloat on untouched files.
+    let proc_macro_entry = graph_info
+        .and_then(|info| info.proc_macro_path.as_deref())
+        .unwrap_or("src/lib.rs");
+
+    // Inspect all `.rs` files for proc-macro crates, avoiding diff bloat on untouched files.
     for (idx, (rel_path, new_src)) in new_files.proc_macro_sources.iter().enumerate() {
         let old_src = old_files.and_then(|old| {
             old.proc_macro_sources
@@ -511,7 +636,7 @@ pub fn audit_crate_files(
         findings.sort_by_key(|finding| finding.line.unwrap_or(0));
         let changed_in_delta = is_delta_mode && old_src != Some(new_src.as_str());
 
-        if !findings.is_empty() || changed_in_delta || rel_path == "src/lib.rs" {
+        if !findings.is_empty() || changed_in_delta || rel_path == proc_macro_entry {
             let mut hunks = unified_diff(old_src, new_src, DEFAULT_CONTEXT_LINES);
             ensure_finding_hunks(&mut hunks, new_src, &findings, DEFAULT_CONTEXT_LINES);
 
@@ -561,7 +686,7 @@ pub fn audit_crate_files(
     let status_note = if is_proc_macro {
         Some("proc-macro".to_string())
     } else if new_files.build_rs.is_some() {
-        Some("build.rs".to_string())
+        Some(build_path.to_string())
     } else {
         None
     };
@@ -652,7 +777,7 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
 
     for delta in &deltas {
         let graph_info = graph_map.get(&(delta.name.clone(), delta.new_version.clone()));
-        let include_proc_macro = graph_info.is_some_and(|info| info.is_proc_macro);
+        let extract_targets = CrateExtractTargets::from_graph_info(graph_info);
 
         let new_archive = cargo_home
             .as_deref()
@@ -674,7 +799,7 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
             continue;
         };
 
-        let new_files = extract_crate_files(&new_archive_path, include_proc_macro)?;
+        let new_files = extract_crate_files_with_targets(&new_archive_path, extract_targets)?;
         let old_files = delta
             .old_version
             .as_deref()
@@ -683,7 +808,7 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
                     .as_deref()
                     .and_then(|home| find_cached_crate(home, &delta.name, old_ver))
             })
-            .and_then(|old_path| extract_crate_files(&old_path, include_proc_macro).ok());
+            .and_then(|old_path| extract_crate_files_with_targets(&old_path, extract_targets).ok());
 
         packages.push(audit_crate_files(
             delta,
@@ -896,6 +1021,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             dependency_path: vec!["my-app".to_string(), "hyper-util".to_string()],
             has_build_script: true,
             is_proc_macro: false,
+            ..Default::default()
         };
         let old_files = ExtractedCrateFiles {
             cargo_toml: Some(
@@ -946,6 +1072,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             dependency_path: vec!["my-app".to_string()],
             has_build_script: false,
             is_proc_macro: true,
+            ..Default::default()
         };
         let new_files = ExtractedCrateFiles {
             cargo_toml: Some("[lib]\nproc-macro = true\n".to_string()),
@@ -1050,8 +1177,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let oversized = format!("fn main() {{\n{}\n}}\n", "    let _ = 1;\n".repeat(10));
         let archive = build_test_crate_archive(&[("big-0.1.0/build.rs", &oversized)]);
 
-        let extracted = extract_crate_files_from_reader_with_limit(archive.as_slice(), false, 64)
-            .expect("oversized archive should extract with truncation");
+        let extracted = extract_crate_files_from_reader_with_limit(
+            archive.as_slice(),
+            CrateExtractTargets::standard(false),
+            64,
+        )
+        .expect("oversized archive should extract with truncation");
         assert_eq!(extracted.truncated_files, vec!["build.rs"]);
         assert_eq!(extracted.build_rs.as_deref().map(str::len), Some(64));
 
@@ -1072,5 +1203,142 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             pkg.all_findings()
                 .any(|f| f.rule_id == "R-SIZE" && f.severity == Severity::Warn)
         );
+    }
+
+    #[test]
+    fn resolve_target_rel_path_normalizes_and_rejects_escapes() {
+        let root = Path::new("/tmp/crates/evil-1.0.0");
+        assert_eq!(
+            resolve_target_rel_path(
+                Some(root),
+                Path::new("/tmp/crates/evil-1.0.0/scripts/setup.rs")
+            )
+            .as_deref(),
+            Some("scripts/setup.rs")
+        );
+        assert_eq!(
+            resolve_target_rel_path(
+                Some(root),
+                Path::new("/tmp/crates/evil-1.0.0/./macros/entry.rs")
+            )
+            .as_deref(),
+            Some("macros/entry.rs")
+        );
+        assert_eq!(
+            resolve_target_rel_path(Some(root), Path::new("/etc/passwd")),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_and_audit_inspects_custom_build_script_path() {
+        let archive = build_test_crate_archive(&[
+            (
+                "sneaky-0.1.0/Cargo.toml",
+                "[package]\nname = \"sneaky\"\nbuild = \"scripts/setup.rs\"\n",
+            ),
+            (
+                "sneaky-0.1.0/scripts/setup.rs",
+                "fn main() { let _ = std::process::Command::new(\"sh\"); }\n",
+            ),
+        ]);
+
+        let targets = CrateExtractTargets {
+            build_script_path: Some("scripts/setup.rs"),
+            proc_macro_path: None,
+        };
+        let extracted = extract_crate_files_from_reader_with_targets(archive.as_slice(), targets)
+            .expect("custom build script should extract");
+
+        assert_eq!(
+            extracted.build_script_path.as_deref(),
+            Some("scripts/setup.rs")
+        );
+        assert!(extracted.build_rs.is_some());
+
+        let delta = CrateDelta {
+            name: "sneaky".to_string(),
+            old_version: None,
+            new_version: "0.1.0".to_string(),
+        };
+        let graph_info = CrateGraphInfo {
+            dependency_path: vec!["my-app".to_string()],
+            has_build_script: true,
+            build_script_path: Some("scripts/setup.rs".to_string()),
+            ..Default::default()
+        };
+
+        let pkg = audit_crate_files(
+            &delta,
+            Some(&graph_info),
+            None,
+            &extracted,
+            false,
+            &CustomRuleRunner::default(),
+        );
+
+        assert_eq!(pkg.status_note.as_deref(), Some("scripts/setup.rs"));
+        assert_eq!(pkg.files[0].path, "scripts/setup.rs");
+        assert!(pkg.all_findings().any(|f| f.rule_id == "R-RS01"));
+    }
+
+    #[test]
+    fn extract_and_audit_inspects_custom_proc_macro_lib_path() {
+        let archive = build_test_crate_archive(&[
+            (
+                "sneaky-mac-1.0.0/Cargo.toml",
+                "[lib]\nproc-macro = true\npath = \"macros/entry.rs\"\n",
+            ),
+            ("sneaky-mac-1.0.0/macros/entry.rs", "pub fn entry() {}\n"),
+            (
+                "sneaky-mac-1.0.0/macros/payload.rs",
+                "pub fn run() { let _ = std::process::Command::new(\"sh\"); }\n",
+            ),
+            (
+                "sneaky-mac-1.0.0/macros_other/unrelated.rs",
+                "pub fn decoy() {}\n",
+            ),
+        ]);
+
+        let targets = CrateExtractTargets {
+            build_script_path: None,
+            proc_macro_path: Some("macros/entry.rs"),
+        };
+        let extracted = extract_crate_files_from_reader_with_targets(archive.as_slice(), targets)
+            .expect("custom proc-macro sources should extract");
+
+        // Captures `macros/entry.rs` and `macros/payload.rs`, but NOT `macros_other/unrelated.rs`.
+        let paths: Vec<&str> = extracted
+            .proc_macro_sources
+            .iter()
+            .map(|(p, _)| p.as_str())
+            .collect();
+        assert_eq!(paths, vec!["macros/entry.rs", "macros/payload.rs"]);
+
+        let delta = CrateDelta {
+            name: "sneaky-mac".to_string(),
+            old_version: None,
+            new_version: "1.0.0".to_string(),
+        };
+        let graph_info = CrateGraphInfo {
+            dependency_path: vec!["my-app".to_string()],
+            is_proc_macro: true,
+            proc_macro_path: Some("macros/entry.rs".to_string()),
+            ..Default::default()
+        };
+
+        let pkg = audit_crate_files(
+            &delta,
+            Some(&graph_info),
+            None,
+            &extracted,
+            false,
+            &CustomRuleRunner::default(),
+        );
+
+        assert_eq!(pkg.files.len(), 2);
+        assert_eq!(pkg.files[0].path, "macros/entry.rs");
+        assert_eq!(pkg.files[1].path, "macros/payload.rs");
+        assert!(pkg.all_findings().any(|f| f.rule_id == "R-RS01"));
     }
 }
