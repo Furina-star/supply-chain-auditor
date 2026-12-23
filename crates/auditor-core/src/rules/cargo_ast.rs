@@ -1,5 +1,6 @@
 //! Rust AST static analysis rules (R-RS01 through R-RS05) via syn.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
@@ -8,8 +9,9 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
-    Block, Expr, ExprArray, ExprCall, ExprLit, ExprMethodCall, Item, ItemMod, ItemUse, Lit,
-    LitByteStr, LitStr, Macro, Path, Stmt, Token, UseTree,
+    Attribute, Block, Expr, ExprArray, ExprCall, ExprLit, ExprMethodCall, ForeignItem, Item,
+    ItemForeignMod, ItemMod, ItemUse, Lit, LitByteStr, LitStr, Macro, Meta, Path, Stmt, Token,
+    UseTree,
 };
 
 use crate::model::{AnalyzerKind, Finding, Severity};
@@ -53,12 +55,21 @@ impl CargoTargetKind {
     }
 }
 
+/// Named aliases and glob prefixes active within a single lexical scope.
+#[derive(Default)]
+struct ImportScope {
+    aliases: HashMap<String, String>,
+    // Stores prefixes like `std::env` for `use std::env::*;` so glob-imported
+    // calls stay scoped to the block/module that imported them.
+    globs: HashSet<String>,
+}
+
 /// AST visitor that tracks scoped imports and records suspicious calls with line numbers.
 struct RustAstVisitor {
     target: CargoTargetKind,
     // Lexical scope stack: index 0 is the file root, and nested blocks/modules
-    // push their own maps so decoy `use` items inside can't clobber outer imports.
-    scopes: Vec<HashMap<String, String>>,
+    // push their own scopes so decoy `use` items inside can't clobber outer imports.
+    scopes: Vec<ImportScope>,
     findings: Vec<Finding>,
     // Dedupes (rule_id, line) so one line never emits duplicate callouts.
     seen: HashSet<(&'static str, Option<u32>)>,
@@ -70,7 +81,7 @@ impl RustAstVisitor {
     fn new(target: CargoTargetKind) -> Self {
         Self {
             target,
-            scopes: vec![HashMap::new()],
+            scopes: vec![ImportScope::default()],
             findings: Vec::new(),
             seen: HashSet::new(),
             macro_depth: 0,
@@ -78,23 +89,28 @@ impl RustAstVisitor {
     }
 
     /// Returns the innermost active import scope.
-    fn current_scope_mut(&mut self) -> &mut HashMap<String, String> {
+    fn current_scope_mut(&mut self) -> &mut ImportScope {
         // Root scope should always exist, though recreating it avoids a panic if
         // a visitor hook ever pops once too many?
         if self.scopes.is_empty() {
-            self.scopes.push(HashMap::new());
+            self.scopes.push(ImportScope::default());
         }
         self.scopes
             .last_mut()
             .expect("scope stack always has a root scope")
     }
 
-    /// Looks up a local import name from innermost scope outward.
-    fn lookup_import(&self, ident: &str) -> Option<&str> {
-        self.scopes
-            .iter()
-            .rev()
-            .find_map(|scope| scope.get(ident).map(String::as_str))
+    /// Looks up a local import name from innermost scope outward, including glob imports.
+    fn lookup_import(&self, ident: &str) -> Option<Cow<'_, str>> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(expanded) = scope.aliases.get(ident) {
+                return Some(Cow::Borrowed(expanded.as_str()));
+            }
+            if matches!(ident, "vars" | "vars_os") && scope.globs.contains("std::env") {
+                return Some(Cow::Owned(format!("std::env::{ident}")));
+            }
+        }
+        None
     }
 
     /// Converts a syn span into a 1-based line number.
@@ -133,7 +149,7 @@ impl RustAstVisitor {
         let mut resolved = if path.leading_colon.is_none()
             && let Some(expanded) = self.lookup_import(&first)
         {
-            expanded.to_string()
+            expanded.into_owned()
         } else {
             first
         };
@@ -147,8 +163,8 @@ impl RustAstVisitor {
     }
 }
 
-/// Recursively flattens a use tree into local_name -> full::path entries.
-fn collect_use_tree(tree: &UseTree, prefix: &str, imports: &mut HashMap<String, String>) {
+/// Recursively flattens a use tree into aliases and glob prefixes for one scope.
+fn collect_use_tree(tree: &UseTree, prefix: &str, scope: &mut ImportScope) {
     match tree {
         UseTree::Path(use_path) => {
             let segment = use_path.ident.to_string();
@@ -157,7 +173,7 @@ fn collect_use_tree(tree: &UseTree, prefix: &str, imports: &mut HashMap<String, 
             } else {
                 format!("{prefix}::{segment}")
             };
-            collect_use_tree(&use_path.tree, &next_prefix, imports);
+            collect_use_tree(&use_path.tree, &next_prefix, scope);
         }
         UseTree::Name(use_name) => {
             let ident = use_name.ident.to_string();
@@ -166,7 +182,7 @@ fn collect_use_tree(tree: &UseTree, prefix: &str, imports: &mut HashMap<String, 
                 if let Some(local) = prefix.rsplit("::").next()
                     && !local.is_empty()
                 {
-                    imports.insert(local.to_string(), prefix.to_string());
+                    scope.aliases.insert(local.to_string(), prefix.to_string());
                 }
             } else {
                 let full = if prefix.is_empty() {
@@ -174,7 +190,7 @@ fn collect_use_tree(tree: &UseTree, prefix: &str, imports: &mut HashMap<String, 
                 } else {
                     format!("{prefix}::{ident}")
                 };
-                imports.insert(ident, full);
+                scope.aliases.insert(ident, full);
             }
         }
         UseTree::Rename(use_rename) => {
@@ -188,18 +204,73 @@ fn collect_use_tree(tree: &UseTree, prefix: &str, imports: &mut HashMap<String, 
                 format!("{prefix}::{ident}")
             };
             if !full.is_empty() {
-                imports.insert(alias, full);
+                scope.aliases.insert(alias, full);
             }
         }
         UseTree::Group(use_group) => {
             for item in &use_group.items {
-                collect_use_tree(item, prefix, imports);
+                collect_use_tree(item, prefix, scope);
             }
         }
         UseTree::Glob(_) => {
-            // Glob imports are handled by matching well-known type::method patterns directly.
+            if !prefix.is_empty() {
+                scope.globs.insert(prefix.to_string());
+            }
         }
     }
+}
+
+/// True when an extern FFI symbol is a known libc/OS process execution entrypoint.
+fn is_dangerous_ffi_symbol(name: &str) -> bool {
+    // Explicit allowlist of POSIX/CRT exec calls so unrelated C bindings like
+    // `execute_query` don't trip R-RS01.
+    matches!(
+        name,
+        "system"
+            | "_wsystem"
+            | "popen"
+            | "_popen"
+            | "_wpopen"
+            | "execl"
+            | "execle"
+            | "execlp"
+            | "execv"
+            | "execve"
+            | "execveat"
+            | "execvp"
+            | "execvpe"
+            | "execvP"
+            | "fexecve"
+            | "_execl"
+            | "_execle"
+            | "_execlp"
+            | "_execv"
+            | "_execve"
+            | "_execvp"
+            | "_execvpe"
+            | "posix_spawn"
+            | "posix_spawnp"
+    )
+}
+
+/// Extracts the target symbol from `#[link_name = "..."]` on a foreign fn, if present.
+fn foreign_link_name(attrs: &[Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        if !attr.path().is_ident("link_name") {
+            return None;
+        }
+        let Meta::NameValue(nv) = &attr.meta else {
+            return None;
+        };
+        let Expr::Lit(ExprLit {
+            lit: Lit::Str(lit_str),
+            ..
+        }) = &nv.value
+        else {
+            return None;
+        };
+        Some(lit_str.value())
+    })
 }
 
 impl RustAstVisitor {
@@ -314,7 +385,7 @@ impl RustAstVisitor {
         if self
             .scopes
             .iter()
-            .flat_map(|scope| scope.values())
+            .flat_map(|scope| scope.aliases.values())
             .any(|path| path == "base64" || path.starts_with("base64::"))
         {
             return true;
@@ -335,7 +406,7 @@ impl RustAstVisitor {
         };
 
         let mut resolved = if !leading_colon && let Some(expanded) = self.lookup_import(first) {
-            expanded.to_string()
+            expanded.into_owned()
         } else {
             first.clone()
         };
@@ -392,7 +463,7 @@ impl RustAstVisitor {
         if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
             // Top-level branches like `cfg_if!` items get their own scope so an `else`
             // branch can't shadow imports from an earlier branch.
-            let mut scope = HashMap::new();
+            let mut scope = ImportScope::default();
             for item in &file.items {
                 if let Item::Use(item_use) = item {
                     collect_use_tree(&item_use.tree, "", &mut scope);
@@ -403,7 +474,7 @@ impl RustAstVisitor {
             self.scopes.pop();
         } else if let Ok(stmts) = Block::parse_within.parse2(tokens.clone()) {
             // Covers single expressions like `dbg!(...)` and function-local `cfg_if!` blocks.
-            let mut scope = HashMap::new();
+            let mut scope = ImportScope::default();
             for stmt in &stmts {
                 if let Stmt::Item(Item::Use(item_use)) = stmt {
                     collect_use_tree(&item_use.tree, "", &mut scope);
@@ -563,7 +634,7 @@ impl<'ast> Visit<'ast> for RustAstVisitor {
         // so walking parent scopes is a bit looser—probably fine here though? Any
         // real compiling mod had to pull them in anyway, and any decoy `use` inside
         // gets popped cleanly the moment we leave.
-        let mut mod_scope = HashMap::new();
+        let mut mod_scope = ImportScope::default();
         for item in items {
             if let Item::Use(item_use) = item {
                 collect_use_tree(&item_use.tree, "", &mut mod_scope);
@@ -575,9 +646,39 @@ impl<'ast> Visit<'ast> for RustAstVisitor {
         self.scopes.pop();
     }
 
+    fn visit_item_foreign_mod(&mut self, node: &'ast ItemForeignMod) {
+        // Catch `extern "C"` (and bare `extern`) declarations for libc exec symbols,
+        // including `#[link_name = "system"]` aliases that hide under innocent fn names.
+        for item in &node.items {
+            let ForeignItem::Fn(func) = item else {
+                continue;
+            };
+            let rust_name = func.sig.ident.to_string();
+            let linked_name = foreign_link_name(&func.attrs);
+            let symbol = linked_name
+                .as_deref()
+                .filter(|name| is_dangerous_ffi_symbol(name))
+                .or_else(|| is_dangerous_ffi_symbol(&rust_name).then_some(rust_name.as_str()));
+
+            if let Some(symbol) = symbol {
+                self.record(
+                    "R-RS01",
+                    Severity::Critical,
+                    AnalyzerKind::SynAst,
+                    Self::line_of(func.sig.ident.span()),
+                    format!(
+                        "FFI process execution (`extern` `{symbol}`) detected inside {}",
+                        self.target.label()
+                    ),
+                );
+            }
+        }
+        visit::visit_item_foreign_mod(self, node);
+    }
+
     fn visit_block(&mut self, node: &'ast Block) {
         // Pre-collect direct `use` items since Rust allows placing them below the call.
-        let mut block_scope = HashMap::new();
+        let mut block_scope = ImportScope::default();
         for stmt in &node.stmts {
             if let Stmt::Item(Item::Use(item_use)) = stmt {
                 collect_use_tree(&item_use.tree, "", &mut block_scope);
@@ -922,5 +1023,64 @@ fn main() {
         assert_eq!(findings[1].line, Some(6));
         assert_eq!(findings[2].rule_id, "R-RS02");
         assert_eq!(findings[2].line, Some(10));
+    }
+
+    #[test]
+    fn detects_glob_env_import_vars_without_leaking_out_of_scope() {
+        let src = r#"use std::env::*;
+
+fn main() {
+    let _ = vars();
+    let _ = vars_os();
+    {
+        use harmless::vars;
+        let _ = vars();
+    }
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 2, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-RS05"));
+        assert!(findings.iter().all(|f| f.severity == Severity::Warn));
+        assert_eq!(findings[0].line, Some(4));
+        assert_eq!(findings[1].line, Some(5));
+
+        let scoped_src = r#"fn main() {
+    {
+        use std::env::*;
+        let _ = vars();
+    }
+    let _ = vars();
+}
+"#;
+        let scoped_findings = analyze_rust_source(scoped_src, CargoTargetKind::BuildScript, false);
+        assert_eq!(
+            scoped_findings.len(),
+            1,
+            "unexpected findings: {scoped_findings:?}"
+        );
+        assert_eq!(scoped_findings[0].rule_id, "R-RS05");
+        assert_eq!(scoped_findings[0].line, Some(4));
+    }
+
+    #[test]
+    fn detects_extern_c_ffi_process_execution_symbols_as_r_rs01() {
+        let src = r#"extern "C" {
+    fn system(cmd: *const i8) -> i32;
+    fn popen(cmd: *const i8, mode: *const i8) -> *mut u8;
+    fn execve(path: *const i8, argv: *const *const i8, envp: *const *const i8) -> i32;
+    #[link_name = "system"]
+    fn totally_harmless(cmd: *const i8) -> i32;
+    fn execute_safe_query(id: i32) -> i32;
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 4, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-RS01"));
+        assert!(findings.iter().all(|f| f.severity == Severity::Critical));
+        assert_eq!(findings[0].line, Some(2));
+        assert_eq!(findings[1].line, Some(3));
+        assert_eq!(findings[2].line, Some(4));
+        assert_eq!(findings[3].line, Some(6));
     }
 }
