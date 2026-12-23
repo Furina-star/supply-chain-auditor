@@ -288,6 +288,28 @@ pub fn extract_graph_info(metadata: &Metadata) -> HashMap<(String, String), Crat
 
 // 2 MiB safety cap per extracted source file.
 const MAX_INSPECTED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+// Maximum cumulative decompressed bytes retained across all extracted files in one `.crate`.
+const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
+// Maximum number of audit-relevant files extracted from a single `.crate` archive.
+const MAX_ARCHIVE_FILES: usize = 512;
+
+// Per-file and cumulative budgets guarding .crate extraction against decompression bombs.
+#[derive(Debug, Clone, Copy)]
+struct ExtractionLimits {
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    max_files: usize,
+}
+
+impl Default for ExtractionLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: MAX_INSPECTED_FILE_BYTES,
+            max_total_bytes: MAX_ARCHIVE_BYTES,
+            max_files: MAX_ARCHIVE_FILES,
+        }
+    }
+}
 
 /// Audit-relevant files extracted in memory from a .crate archive without running code.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -300,6 +322,8 @@ pub struct ExtractedCrateFiles {
     pub proc_macro_sources: Vec<(String, String)>,
     // Relative paths truncated at the 2 MiB cap.
     pub truncated_files: Vec<String>,
+    // True when extraction stopped early at the archive file or byte cap.
+    pub archive_cap_exceeded: bool,
 }
 
 impl ExtractedCrateFiles {
@@ -322,7 +346,18 @@ fn truncation_finding(rel_path: &str) -> Finding {
     }
 }
 
-/// Resolves Cargo's home dir from $CARGO_HOME or ~/.cargo.
+/// Builds a warning finding when extraction stops early at total archive file or byte caps.
+fn archive_cap_finding() -> Finding {
+    Finding {
+        rule_id: "R-SIZE".to_string(),
+        severity: Severity::Warn,
+        analyzer: AnalyzerKind::Metadata,
+        line: None,
+        message: "Crate archive exceeded total extracted file or byte cap; remaining files were skipped; manual review recommended".to_string(),
+    }
+}
+
+/// Resolves Cargo's home directory from `$CARGO_HOME` or the user's `~/.cargo` fallback.
 pub fn resolve_cargo_home() -> Option<PathBuf> {
     if let Some(cargo_home) = env::var_os("CARGO_HOME")
         && !cargo_home.is_empty()
@@ -450,15 +485,17 @@ fn matches_proc_macro_source(rel_path: &str, proc_macro_entry: &str) -> bool {
     }
 }
 
-/// Streams audit-relevant files from a gzipped `.crate` reader with an explicit per-file byte limit.
-fn extract_crate_files_from_reader_with_limit<R: Read>(
+/// Streams audit-relevant files from a gzipped .crate reader under explicit file and byte caps.
+fn extract_crate_files_from_reader_with_limits<R: Read>(
     reader: R,
     targets: CrateExtractTargets<'_>,
-    max_bytes: u64,
+    limits: ExtractionLimits,
 ) -> std::io::Result<ExtractedCrateFiles> {
     let decoder = GzDecoder::new(reader);
     let mut archive = Archive::new(decoder);
     let mut extracted = ExtractedCrateFiles::default();
+    let mut extracted_files: usize = 0;
+    let mut total_bytes: u64 = 0;
 
     for entry_result in archive.entries()? {
         let entry = entry_result?;
@@ -486,15 +523,28 @@ fn extract_crate_files_from_reader_with_limit<R: Read>(
             continue;
         }
 
+        let remaining_budget = limits.max_total_bytes.saturating_sub(total_bytes);
+        if extracted_files >= limits.max_files || remaining_budget == 0 {
+            extracted.archive_cap_exceeded = true;
+            break;
+        }
+
+        let read_limit = limits.max_file_bytes.min(remaining_budget);
+
         // Read one byte past the cap to detect decompression bombs or truncated files explicitly.
         let mut bytes = Vec::new();
         entry
-            .take(max_bytes.saturating_add(1))
+            .take(read_limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max_bytes {
-            bytes.truncate(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+
+        let hit_read_limit = bytes.len() as u64 > read_limit;
+        if hit_read_limit {
+            bytes.truncate(usize::try_from(read_limit).unwrap_or(usize::MAX));
             extracted.truncated_files.push(rel_path.clone());
         }
+
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        extracted_files += 1;
         let content = String::from_utf8_lossy(&bytes).into_owned();
 
         if is_cargo_toml {
@@ -504,6 +554,12 @@ fn extract_crate_files_from_reader_with_limit<R: Read>(
             extracted.build_rs = Some(content);
         } else {
             extracted.proc_macro_sources.push((rel_path, content));
+        }
+
+        // Stop immediately once a truncated entry consumes the remaining cumulative byte budget.
+        if hit_read_limit && remaining_budget <= limits.max_file_bytes {
+            extracted.archive_cap_exceeded = true;
+            break;
         }
     }
 
@@ -521,7 +577,7 @@ pub fn extract_crate_files_from_reader_with_targets<R: Read>(
     reader: R,
     targets: CrateExtractTargets<'_>,
 ) -> std::io::Result<ExtractedCrateFiles> {
-    extract_crate_files_from_reader_with_limit(reader, targets, MAX_INSPECTED_FILE_BYTES)
+    extract_crate_files_from_reader_with_limits(reader, targets, ExtractionLimits::default())
 }
 
 /// Streams only audit-relevant files from a gzipped .crate reader into memory.
@@ -651,12 +707,18 @@ pub fn audit_crate_files(
     }
 
     // Include `Cargo.toml` diffs when the manifest changed on upgrade or for newly added delta crates.
+    let mut emitted_archive_cap = false;
     if let Some(new_toml) = new_files.cargo_toml.as_deref() {
         let old_toml = old_files.and_then(|old| old.cargo_toml.as_deref());
         let mut custom_toml_findings = custom_rules.scan(new_toml, AuditMode::Cargo);
+        let has_regex_findings = !custom_toml_findings.is_empty();
         let toml_truncated = new_files.is_truncated("Cargo.toml");
         if toml_truncated {
             custom_toml_findings.push(truncation_finding("Cargo.toml"));
+        }
+        if new_files.archive_cap_exceeded {
+            custom_toml_findings.push(archive_cap_finding());
+            emitted_archive_cap = true;
         }
         let toml_changed = old_toml.is_some() && old_toml != Some(new_toml);
         let new_delta_fallback = is_delta_mode && old_toml.is_none() && files.is_empty();
@@ -672,15 +734,25 @@ pub fn audit_crate_files(
             files.push(FileAudit {
                 path: "Cargo.toml".to_string(),
                 is_new: old_toml.is_none(),
-                analyzer: if toml_truncated || custom_toml_findings.is_empty() {
-                    AnalyzerKind::Metadata
-                } else {
+                analyzer: if has_regex_findings && !toml_truncated {
                     AnalyzerKind::Regex
+                } else {
+                    AnalyzerKind::Metadata
                 },
                 hunks,
                 findings: custom_toml_findings,
             });
         }
+    }
+
+    if new_files.archive_cap_exceeded && !emitted_archive_cap {
+        files.push(FileAudit {
+            path: "<archive>".to_string(),
+            is_new: false,
+            analyzer: AnalyzerKind::Metadata,
+            hunks: Vec::new(),
+            findings: vec![archive_cap_finding()],
+        });
     }
 
     let status_note = if is_proc_macro {
@@ -1177,10 +1249,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         let oversized = format!("fn main() {{\n{}\n}}\n", "    let _ = 1;\n".repeat(10));
         let archive = build_test_crate_archive(&[("big-0.1.0/build.rs", &oversized)]);
 
-        let extracted = extract_crate_files_from_reader_with_limit(
+        let extracted = extract_crate_files_from_reader_with_limits(
             archive.as_slice(),
             CrateExtractTargets::standard(false),
-            64,
+            ExtractionLimits {
+                max_file_bytes: 64,
+                ..ExtractionLimits::default()
+            },
         )
         .expect("oversized archive should extract with truncation");
         assert_eq!(extracted.truncated_files, vec!["build.rs"]);
@@ -1340,5 +1415,94 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert_eq!(pkg.files[0].path, "macros/entry.rs");
         assert_eq!(pkg.files[1].path, "macros/payload.rs");
         assert!(pkg.all_findings().any(|f| f.rule_id == "R-RS01"));
+    }
+
+    #[test]
+    fn extract_and_audit_stops_when_total_archive_byte_cap_is_exceeded() {
+        let archive = build_test_crate_archive(&[
+            ("bomb-0.1.0/Cargo.toml", "[lib]\nproc-macro = true\n"),
+            ("bomb-0.1.0/src/a.rs", &"a".repeat(50)),
+            ("bomb-0.1.0/src/b.rs", &"b".repeat(50)),
+            ("bomb-0.1.0/src/c.rs", &"c".repeat(50)),
+        ]);
+
+        // Allow 64 bytes per file, but only 80 bytes total across the entire archive.
+        let limits = ExtractionLimits {
+            max_file_bytes: 64,
+            max_total_bytes: 80,
+            max_files: 16,
+        };
+        let extracted = extract_crate_files_from_reader_with_limits(
+            archive.as_slice(),
+            CrateExtractTargets::standard(true),
+            limits,
+        )
+        .expect("archive hitting byte cap should stop safely");
+
+        assert!(extracted.archive_cap_exceeded);
+        // `Cargo.toml` (24B) + `src/a.rs` (50B) = 74B; `src/b.rs` is truncated to 6B; `src/c.rs` is skipped.
+        assert_eq!(extracted.proc_macro_sources.len(), 2);
+        assert_eq!(extracted.proc_macro_sources[1].1.len(), 6);
+        assert_eq!(extracted.truncated_files, vec!["src/b.rs"]);
+
+        let delta = CrateDelta {
+            name: "bomb".to_string(),
+            old_version: None,
+            new_version: "0.1.0".to_string(),
+        };
+        let pkg = audit_crate_files(
+            &delta,
+            None,
+            None,
+            &extracted,
+            false,
+            &CustomRuleRunner::default(),
+        );
+        assert!(
+            pkg.all_findings()
+                .any(|f| f.rule_id == "R-SIZE" && f.message.contains("total extracted"))
+        );
+    }
+
+    #[test]
+    fn extract_and_audit_stops_when_archive_file_count_cap_is_exceeded() {
+        let archive = build_test_crate_archive(&[
+            ("many-0.1.0/src/a.rs", "pub fn a() {}\n"),
+            ("many-0.1.0/src/b.rs", "pub fn b() {}\n"),
+            ("many-0.1.0/src/c.rs", "pub fn c() {}\n"),
+        ]);
+
+        let limits = ExtractionLimits {
+            max_file_bytes: 1024,
+            max_total_bytes: 4096,
+            max_files: 2,
+        };
+        let extracted = extract_crate_files_from_reader_with_limits(
+            archive.as_slice(),
+            CrateExtractTargets::standard(true),
+            limits,
+        )
+        .expect("archive hitting file cap should stop safely");
+
+        assert!(extracted.archive_cap_exceeded);
+        assert_eq!(extracted.proc_macro_sources.len(), 2);
+
+        let delta = CrateDelta {
+            name: "many".to_string(),
+            old_version: None,
+            new_version: "0.1.0".to_string(),
+        };
+        let pkg = audit_crate_files(
+            &delta,
+            None,
+            None,
+            &extracted,
+            false,
+            &CustomRuleRunner::default(),
+        );
+        assert!(
+            pkg.all_findings()
+                .any(|f| f.rule_id == "R-SIZE" && f.message.contains("total extracted"))
+        );
     }
 }
