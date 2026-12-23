@@ -2,17 +2,23 @@
 
 use std::collections::{HashMap, HashSet};
 
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
     Block, Expr, ExprArray, ExprCall, ExprLit, ExprMethodCall, Item, ItemMod, ItemUse, Lit,
-    LitByteStr, LitStr, Macro, Path, Stmt, UseTree,
+    LitByteStr, LitStr, Macro, Path, Stmt, Token, UseTree,
 };
 
 use crate::model::{AnalyzerKind, Finding, Severity};
 
 // Minimum integer array length treated as potential byte-array obfuscation.
 const MIN_OBFUSCATED_BYTE_ARRAY_LEN: usize = 16;
+
+// Caps recursive macro token inspection so pathological nesting can't blow the stack.
+const MAX_MACRO_DEPTH: usize = 16;
 
 // Sensitive path substrings flagged by R-RS03 inside build scripts or proc-macros.
 const SENSITIVE_PATH_MARKERS: &[&str] = &[
@@ -56,6 +62,7 @@ struct RustAstVisitor {
     findings: Vec<Finding>,
     // Dedupes (rule_id, line) so one line never emits duplicate callouts.
     seen: HashSet<(&'static str, Option<u32>)>,
+    macro_depth: usize,
 }
 
 impl RustAstVisitor {
@@ -66,6 +73,7 @@ impl RustAstVisitor {
             scopes: vec![HashMap::new()],
             findings: Vec::new(),
             seen: HashSet::new(),
+            macro_depth: 0,
         }
     }
 
@@ -319,6 +327,224 @@ impl RustAstVisitor {
 
         false
     }
+
+    /// Joins raw identifier segments with `::` and expands the leading segment from active scopes.
+    fn resolve_segment_strings(&self, segments: &[String], leading_colon: bool) -> String {
+        let Some((first, rest)) = segments.split_first() else {
+            return String::new();
+        };
+
+        let mut resolved = if !leading_colon && let Some(expanded) = self.lookup_import(first) {
+            expanded.to_string()
+        } else {
+            first.clone()
+        };
+
+        for seg in rest {
+            resolved.push_str("::");
+            resolved.push_str(seg);
+        }
+
+        resolved
+    }
+
+    /// Flags long all-integer lists (arrays or `vec![...]`) as byte-array obfuscation.
+    fn check_byte_array_exprs<'a, I>(&mut self, elems: I, line: Option<u32>)
+    where
+        I: IntoIterator<Item = &'a Expr>,
+    {
+        let mut count = 0usize;
+        for elem in elems {
+            if !matches!(
+                elem,
+                Expr::Lit(ExprLit {
+                    lit: Lit::Int(_),
+                    ..
+                })
+            ) {
+                return;
+            }
+            count += 1;
+        }
+
+        if count >= MIN_OBFUSCATED_BYTE_ARRAY_LEN {
+            self.record(
+                "R-RS03",
+                Severity::High,
+                AnalyzerKind::SynAst,
+                line,
+                format!(
+                    "Byte-array payload obfuscation ({count} numeric elements) detected inside {}",
+                    self.target.label()
+                ),
+            );
+        }
+    }
+
+    /// Parses or scans macro token streams so payloads can't hide inside macro bodies.
+    fn inspect_macro_tokens(&mut self, tokens: &TokenStream, fallback_line: Option<u32>) {
+        if tokens.is_empty() || self.macro_depth >= MAX_MACRO_DEPTH {
+            return;
+        }
+
+        self.macro_depth += 1;
+
+        if let Ok(file) = syn::parse2::<syn::File>(tokens.clone()) {
+            // Top-level branches like `cfg_if!` items get their own scope so an `else`
+            // branch can't shadow imports from an earlier branch.
+            let mut scope = HashMap::new();
+            for item in &file.items {
+                if let Item::Use(item_use) = item {
+                    collect_use_tree(&item_use.tree, "", &mut scope);
+                }
+            }
+            self.scopes.push(scope);
+            visit::visit_file(self, &file);
+            self.scopes.pop();
+        } else if let Ok(stmts) = Block::parse_within.parse2(tokens.clone()) {
+            // Covers single expressions like `dbg!(...)` and function-local `cfg_if!` blocks.
+            let mut scope = HashMap::new();
+            for stmt in &stmts {
+                if let Stmt::Item(Item::Use(item_use)) = stmt {
+                    collect_use_tree(&item_use.tree, "", &mut scope);
+                }
+            }
+            self.scopes.push(scope);
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            self.scopes.pop();
+        } else if let Ok(exprs) =
+            Punctuated::<Expr, Token![,]>::parse_terminated.parse2(tokens.clone())
+        {
+            // Covers `vec![...]`, multi-arg `dbg!`, and format/print arguments.
+            let line = exprs
+                .first()
+                .and_then(|expr| Self::line_of(expr.span()))
+                .or(fallback_line);
+            self.check_byte_array_exprs(&exprs, line);
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+        } else {
+            // Custom macro syntax (`cfg_if!` outer branches, DSLs, `macro_rules!`) won't
+            // parse as normal Rust, so fall back to walking raw token trees.
+            self.scan_raw_token_stream(tokens);
+        }
+
+        self.macro_depth -= 1;
+    }
+
+    /// Fallback token-tree walker for custom macro DSLs that don't parse as Rust AST.
+    fn scan_raw_token_stream(&mut self, tokens: &TokenStream) {
+        let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+        let mut i = 0;
+        let mut int_run_len = 0usize;
+        let mut int_run_line = None;
+
+        while i < trees.len() {
+            match &trees[i] {
+                TokenTree::Group(group) => {
+                    int_run_len = 0;
+                    int_run_line = None;
+                    self.inspect_macro_tokens(&group.stream(), Self::line_of(group.span()));
+                    i += 1;
+                }
+                TokenTree::Literal(lit) => {
+                    match Lit::new(lit.clone()) {
+                        Lit::Str(lit_str) => {
+                            int_run_len = 0;
+                            int_run_line = None;
+                            self.check_sensitive_text(&lit_str.value(), Self::line_of(lit.span()));
+                        }
+                        Lit::ByteStr(lit_bytes) => {
+                            int_run_len = 0;
+                            int_run_line = None;
+                            if let Ok(text) = std::str::from_utf8(&lit_bytes.value()) {
+                                self.check_sensitive_text(text, Self::line_of(lit.span()));
+                            }
+                        }
+                        Lit::Int(_) => {
+                            if int_run_len == 0 {
+                                int_run_line = Self::line_of(lit.span());
+                            }
+                            int_run_len += 1;
+                            if int_run_len == MIN_OBFUSCATED_BYTE_ARRAY_LEN {
+                                // Trigger once when crossing the threshold; exact count doesn't
+                                // matter much in raw fallback tokens probably...
+                                self.record(
+                                    "R-RS03",
+                                    Severity::High,
+                                    AnalyzerKind::SynAst,
+                                    int_run_line,
+                                    format!(
+                                        "Byte-array payload obfuscation ({int_run_len}+ numeric elements) detected inside {}",
+                                        self.target.label()
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {
+                            int_run_len = 0;
+                            int_run_line = None;
+                        }
+                    }
+                    i += 1;
+                }
+                TokenTree::Punct(punct) if punct.as_char() == ',' => {
+                    i += 1;
+                }
+                TokenTree::Ident(_) => {
+                    int_run_len = 0;
+                    int_run_line = None;
+
+                    // Collect a `::`-separated path like `std::process::Command::new` or `Cmd::new`.
+                    let start = i;
+                    let path_line = Self::line_of(trees[i].span());
+                    let leading_colon = start >= 2
+                        && matches!(&trees[start - 1], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[start - 2], TokenTree::Punct(p) if p.as_char() == ':');
+                    let mut segments = Vec::new();
+
+                    while let Some(TokenTree::Ident(ident)) = trees.get(i) {
+                        segments.push(ident.to_string());
+                        i += 1;
+                        if matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                            && matches!(trees.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':')
+                        {
+                            i += 2;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let resolved = self.resolve_segment_strings(&segments, leading_colon);
+                    if matches!(trees.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                    {
+                        self.check_call_path(&resolved, path_line);
+                    } else if matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                        && resolved == "duct::cmd"
+                    {
+                        self.record(
+                            "R-RS01",
+                            Severity::Critical,
+                            AnalyzerKind::SynAst,
+                            path_line,
+                            format!(
+                                "Process spawning macro ('{resolved}') detected inside {}",
+                                self.target.label()
+                            ),
+                        );
+                    }
+                }
+                _ => {
+                    int_run_len = 0;
+                    int_run_line = None;
+                    i += 1;
+                }
+            }
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for RustAstVisitor {
@@ -375,8 +601,8 @@ impl<'ast> Visit<'ast> for RustAstVisitor {
 
     fn visit_macro(&mut self, node: &'ast Macro) {
         let resolved = self.resolve_path(&node.path);
+        let line = Self::line_of(node.path.span());
         if resolved == "duct::cmd" {
-            let line = Self::line_of(node.path.span());
             self.record(
                 "R-RS01",
                 Severity::Critical,
@@ -388,6 +614,7 @@ impl<'ast> Visit<'ast> for RustAstVisitor {
                 ),
             );
         }
+        self.inspect_macro_tokens(&node.tokens, line);
         visit::visit_macro(self, node);
     }
 
@@ -424,31 +651,8 @@ impl<'ast> Visit<'ast> for RustAstVisitor {
     }
 
     fn visit_expr_array(&mut self, node: &'ast ExprArray) {
-        // Flag long all-integer arrays (for example, `[0x63, 0x75, 0x72, 0x6c, ...]`) as obfuscation.
-        let is_byte_payload = node.elems.len() >= MIN_OBFUSCATED_BYTE_ARRAY_LEN
-            && node.elems.iter().all(|elem| {
-                matches!(
-                    elem,
-                    Expr::Lit(ExprLit {
-                        lit: Lit::Int(_),
-                        ..
-                    })
-                )
-            });
-
-        if is_byte_payload {
-            self.record(
-                "R-RS03",
-                Severity::High,
-                AnalyzerKind::SynAst,
-                Self::line_of(node.span()),
-                format!(
-                    "Byte-array payload obfuscation ({} numeric elements) detected inside {}",
-                    node.elems.len(),
-                    self.target.label()
-                ),
-            );
-        }
+        // Flag long all-integer arrays (e.g. `[0x63, 0x75, 0x72, 0x6c, ...]`) as obfuscation.
+        self.check_byte_array_exprs(&node.elems, Self::line_of(node.span()));
         visit::visit_expr_array(self, node);
     }
 }
@@ -670,5 +874,53 @@ fn main() {
         assert_eq!(findings.len(), 1, "unexpected findings: {findings:?}");
         assert_eq!(findings[0].rule_id, "R-RS01");
         assert_eq!(findings[0].line, Some(3));
+    }
+
+    #[test]
+    fn inspects_cfg_if_macro_branches_for_command_and_network_calls() {
+        let src = r#"cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        use std::process::Command;
+
+        fn run() {
+            let _ = Command::new("sh");
+        }
+    } else {
+        fn run() {
+            let _ = std::net::TcpStream::connect("198.51.100.10:443");
+        }
+    }
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 2, "unexpected findings: {findings:?}");
+        assert_eq!(findings[0].rule_id, "R-RS01");
+        assert_eq!(findings[0].line, Some(6));
+        assert_eq!(findings[1].rule_id, "R-RS02");
+        assert_eq!(findings[1].line, Some(10));
+    }
+
+    #[test]
+    fn inspects_dbg_vec_and_custom_macro_token_streams() {
+        let src = r#"use std::process::Command as Cmd;
+
+fn main() {
+    let _ = dbg!(Cmd::new("sh"));
+    let _ = vec![
+        104u8, 116, 116, 112, 115, 58, 47, 47,
+        101, 120, 97, 109, 112, 108, 101, 46,
+    ];
+    let _ = vec![0u8; 64];
+    custom_dsl!(@exec std::net::TcpStream::connect("198.51.100.10:443"));
+}
+"#;
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+        assert_eq!(findings.len(), 3, "unexpected findings: {findings:?}");
+        assert_eq!(findings[0].rule_id, "R-RS01");
+        assert_eq!(findings[0].line, Some(4));
+        assert_eq!(findings[1].rule_id, "R-RS03");
+        assert_eq!(findings[1].line, Some(6));
+        assert_eq!(findings[2].rule_id, "R-RS02");
+        assert_eq!(findings[2].line, Some(10));
     }
 }
