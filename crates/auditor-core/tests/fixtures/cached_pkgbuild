@@ -1,0 +1,11 @@
+# Maintainer: Alice <alice@example.com>
+pkgname=sketchy-helper
+pkgver=1.0.0
+pkgrel=1
+arch=('x86_64')
+source=("https://example.com/sketchy-helper-1.0.0.tar.gz")
+sha256sums=('1111111111111111111111111111111111111111111111111111111111111111')
+
+build() {
+    echo "building $pkgname"
+}

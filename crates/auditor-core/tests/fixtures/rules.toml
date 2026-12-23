@@ -1,0 +1,20 @@
+[[rule]]
+id = "R-USER01"
+severity = "high"
+mode = "all"
+pattern = "EXFIL_MARKER"
+message = "Custom exfiltration marker detected"
+
+[[rule]]
+id = "R-USER02"
+severity = "warn"
+mode = "cargo"
+pattern = "CARGO_SECRET_HOOK"
+message = "Custom Cargo build hook marker detected"
+
+[[rule]]
+id = "R-USER03"
+severity = "warn"
+mode = "aur"
+pattern = "AUR_UNTRUSTED_MIRROR"
+message = "Custom untrusted AUR mirror marker detected"
