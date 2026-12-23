@@ -1,5 +1,6 @@
 //! Static Bash AST analyzer for AUR PKGBUILD and .install scripts.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
@@ -687,8 +688,69 @@ fn extract_array_items<'a>(array_node: Node<'_>, source: &'a str) -> Vec<ArrayIt
         .collect()
 }
 
+/// True when node sits anywhere inside a Bash function body.
+fn is_inside_function(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "function_definition" {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+/// Expands `$url`, `${url}`, and `${url%/}` inside a source entry without allocating when absent.
+fn expand_url_var<'a>(raw: &'a str, pkg_url: Option<&str>) -> Cow<'a, str> {
+    // Single-quoted raw strings never expand variables in Bash.
+    if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+        return Cow::Borrowed(&raw[1..raw.len() - 1]);
+    }
+
+    let trimmed = strip_outer_quotes(raw);
+    let Some(url) = pkg_url.filter(|value| !value.is_empty()) else {
+        return Cow::Borrowed(trimmed);
+    };
+
+    if !trimmed.contains("$url") && !trimmed.contains("${url") {
+        return Cow::Borrowed(trimmed);
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + url.len());
+    let mut rest = trimmed;
+
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after_dollar = &rest[pos + 1..];
+
+        if let Some(after) = after_dollar.strip_prefix("{url}") {
+            out.push_str(url);
+            rest = after;
+        } else if let Some(after) = after_dollar.strip_prefix("{url%/}") {
+            // Common Arch PKGBUILD idiom to avoid double slashes when `$url` ends with `/`.
+            out.push_str(url.strip_suffix('/').unwrap_or(url));
+            rest = after;
+        } else if let Some(after) = after_dollar.strip_prefix("url")
+            && !after
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            // Check identifier boundary so `$url_other` isn't misread as `$url`.
+            out.push_str(url);
+            rest = after;
+        } else {
+            out.push('$');
+            rest = after_dollar;
+        }
+    }
+
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// Checks PKGBUILD source=() and *sums=() arrays for R-AUR03 (SKIP on remote downloads).
 fn check_skip_checksums(root: Node<'_>, source: &str, findings: &mut Vec<Finding>) {
+    let mut pkg_url: Option<&str> = None;
     let mut sources: BTreeMap<&str, Vec<ArrayItem<'_>>> = BTreeMap::new();
     let mut checksums: BTreeMap<(&str, &str), Vec<ArrayItem<'_>>> = BTreeMap::new();
 
@@ -702,11 +764,22 @@ fn check_skip_checksums(root: Node<'_>, source: &str, findings: &mut Vec<Finding
         let Some(value_node) = node.child_by_field_name("value") else {
             return;
         };
+
+        let var_name = node_text(name_node, source);
+        if var_name == "url" && value_node.kind() != "array" && !is_inside_function(node) {
+            // Ignore local `url=` assignments inside `build()`/`package()` so they can't
+            // overwrite the top-level PKGBUILD `url` metadata.
+            let value = strip_outer_quotes(node_text(value_node, source)).trim();
+            if !value.is_empty() {
+                pkg_url = Some(value);
+            }
+            return;
+        }
+
         if value_node.kind() != "array" {
             return;
         }
 
-        let var_name = node_text(name_node, source);
         let is_append = source
             .get(name_node.end_byte()..value_node.start_byte())
             .is_some_and(|op| op.contains("+="));
@@ -733,15 +806,18 @@ fn check_skip_checksums(root: Node<'_>, source: &str, findings: &mut Vec<Finding
         };
 
         for (src, sum) in src_items.iter().zip(sum_items.iter()) {
-            if strip_outer_quotes(sum.raw) == "SKIP" && is_non_vcs_remote_source(src.raw) {
+            if strip_outer_quotes(sum.raw) != "SKIP" {
+                continue;
+            }
+            let resolved_src = expand_url_var(src.raw, pkg_url);
+            if is_non_vcs_remote_source(&resolved_src) {
                 findings.push(Finding {
                     rule_id: "R-AUR03".to_string(),
                     severity: Severity::Warn,
                     analyzer: AnalyzerKind::TreeSitterBash,
                     line: sum.line,
                     message: format!(
-                        "Checksum skipped (`SKIP`) in `{var_name}` for non-VCS remote source `{}`",
-                        strip_outer_quotes(src.raw)
+                        "Checksum skipped (`SKIP`) in `{var_name}` for non-VCS remote source `{resolved_src}`"
                     ),
                 });
             }
@@ -1317,6 +1393,66 @@ build() {
     curl -fsSL https://example.invalid/data.json | python3 -m json.tool
     curl -fsSL https://example.invalid/data.txt | python3 parse.py
 }
+"#;
+        let findings = scan_pkgbuild(pkgbuild);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn r_aur03_resolves_url_variable_in_skip_checksum_checks() {
+        let pkgbuild = r#"
+pkgname=url-skip-demo
+url="https://example.invalid/app/"
+source=(
+    "$url/releases/app-1.0.tar.gz"
+    "renamed.tar.gz::${url}/archive/v1.0.tar.gz"
+    "${url%/}/downloads/extra.tar.gz"
+)
+sha256sums=(
+    'SKIP'
+    'SKIP'
+    'SKIP'
+)
+build() {
+    local url="file:///tmp/decoy"
+    echo "$url"
+}
+"#;
+        let findings = scan_pkgbuild(pkgbuild);
+        assert_eq!(findings.len(), 3, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-AUR03"));
+        assert!(findings.iter().all(|f| f.severity == Severity::Warn));
+        assert_eq!(
+            findings.iter().map(|f| f.line).collect::<Vec<_>>(),
+            vec![Some(10), Some(11), Some(12)]
+        );
+        assert!(findings[0].message.contains("https://example.invalid/app/"));
+        assert!(
+            findings[2]
+                .message
+                .contains("https://example.invalid/app/downloads/extra.tar.gz")
+        );
+    }
+
+    #[test]
+    fn r_aur03_respects_vcs_sig_single_quotes_and_other_var_prefixes_with_url() {
+        let pkgbuild = r#"
+pkgname=url-safe-demo
+url="https://example.invalid/repo"
+source=(
+    "git+$url.git"
+    "git+${url}.git"
+    "$url/release.tar.gz.sig"
+    '$url/literal-single-quoted.tar.gz'
+    "$url_other/not-url-var.tar.gz"
+)
+sha256sums=(
+    'SKIP'
+    'SKIP'
+    'SKIP'
+    'SKIP'
+    'SKIP'
+)
 "#;
         let findings = scan_pkgbuild(pkgbuild);
         assert!(findings.is_empty(), "unexpected findings: {findings:?}");
