@@ -116,7 +116,37 @@ pub fn parse_lockfile(content: &str) -> Result<Vec<LockedPackage>, CargoAuditErr
     Ok(doc.package)
 }
 
-/// Finds new or upgraded registry crates between an optional baseline and the current lockfile.
+/// Extracts (major, minor) numeric components from a SemVer string.
+fn parse_semver_major_minor(version: &str) -> Option<(u64, Option<u64>)> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().and_then(|segment| segment.parse::<u64>().ok());
+    Some((major, minor))
+}
+
+/// Cargo compatibility track (major for >=1.x, (0, minor) for 0.x).
+fn semver_compat_track(version: &str) -> Option<(u64, Option<u64>)> {
+    let (major, minor) = parse_semver_major_minor(version)?;
+    if major == 0 {
+        Some((0, minor))
+    } else {
+        Some((major, None))
+    }
+}
+
+/// Removes and returns the first removed version for name matching predicate.
+fn take_matching_version<'a>(
+    removed_by_name: &mut HashMap<&str, Vec<&'a str>>,
+    name: &str,
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Option<&'a str> {
+    let candidates = removed_by_name.get_mut(name)?;
+    let pos = candidates.iter().position(|ver| predicate(ver))?;
+    Some(candidates.remove(pos))
+}
+
+/// Computes new or upgraded registry crates between an optional baseline and the current lockfile.
 pub fn compute_lockfile_deltas(
     old_lock: Option<&[LockedPackage]>,
     new_lock: &[LockedPackage],
@@ -157,25 +187,59 @@ pub fn compute_lockfile_deltas(
         }
     }
 
-    let mut deltas = Vec::new();
-    for pkg in new_lock.iter().filter(|pkg| pkg.is_registry()) {
-        if old_exact.contains(&(pkg.name.as_str(), pkg.version.as_str())) {
+    let added: Vec<&LockedPackage> = new_lock
+        .iter()
+        .filter(|pkg| pkg.is_registry())
+        .filter(|pkg| !old_exact.contains(&(pkg.name.as_str(), pkg.version.as_str())))
+        .collect();
+    let mut matched_old: Vec<Option<String>> = vec![None; added.len()];
+
+    // Pair same Cargo compatibility track (same major for >=1.x, same 0.minor for 0.x).
+    for (idx, pkg) in added.iter().enumerate() {
+        let Some(target_track) = semver_compat_track(&pkg.version) else {
+            continue;
+        };
+        if let Some(old_ver) = take_matching_version(&mut removed_by_name, &pkg.name, |cand| {
+            semver_compat_track(cand) == Some(target_track)
+        }) {
+            matched_old[idx] = Some(old_ver.to_string());
+        }
+    }
+
+    // Pair remaining same-major upgrades (e.g., 0.8.x -> 0.9.x) before generic fallback.
+    for (idx, pkg) in added.iter().enumerate() {
+        if matched_old[idx].is_some() {
             continue;
         }
+        let Some((target_major, _)) = parse_semver_major_minor(&pkg.version) else {
+            continue;
+        };
+        if let Some(old_ver) = take_matching_version(&mut removed_by_name, &pkg.name, |cand| {
+            parse_semver_major_minor(cand).map(|(major, _)| major) == Some(target_major)
+        }) {
+            matched_old[idx] = Some(old_ver.to_string());
+        }
+    }
 
-        let old_version = removed_by_name
-            .get_mut(pkg.name.as_str())
-            .and_then(Vec::pop)
-            .map(str::to_string);
+    // Fall back to any remaining removed version for the same crate (e.g., 1.x -> 2.x).
+    for (idx, pkg) in added.iter().enumerate() {
+        if matched_old[idx].is_some() {
+            continue;
+        }
+        if let Some(old_ver) = take_matching_version(&mut removed_by_name, &pkg.name, |_| true) {
+            matched_old[idx] = Some(old_ver.to_string());
+        }
+    }
 
-        deltas.push(CrateDelta {
+    added
+        .into_iter()
+        .zip(matched_old)
+        .map(|(pkg, old_version)| CrateDelta {
             name: pkg.name.clone(),
             old_version,
             new_version: pkg.version.clone(),
-        });
-    }
-
-    deltas
+        })
+        .collect()
 }
 
 /// Normalizes a crate-relative path to forward slashes and rejects traversal or absolute paths.
@@ -1503,6 +1567,136 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert!(
             pkg.all_findings()
                 .any(|f| f.rule_id == "R-SIZE" && f.message.contains("total extracted"))
+        );
+    }
+
+    #[test]
+    fn compute_lockfile_deltas_pairs_multi_version_upgrades_by_major_and_minor_track() {
+        let old = vec![
+            LockedPackage {
+                name: "syn".to_string(),
+                version: "1.0.109".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "syn".to_string(),
+                version: "2.0.90".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "rand".to_string(),
+                version: "0.8.5".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "rand".to_string(),
+                version: "0.9.0".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+        ];
+        let new = vec![
+            LockedPackage {
+                name: "syn".to_string(),
+                version: "1.0.110".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "syn".to_string(),
+                version: "2.0.95".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "rand".to_string(),
+                version: "0.8.6".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "rand".to_string(),
+                version: "0.9.1".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+        ];
+
+        let deltas = compute_lockfile_deltas(Some(&old), &new);
+        assert_eq!(
+            deltas,
+            vec![
+                CrateDelta {
+                    name: "syn".to_string(),
+                    old_version: Some("1.0.109".to_string()),
+                    new_version: "1.0.110".to_string(),
+                },
+                CrateDelta {
+                    name: "syn".to_string(),
+                    old_version: Some("2.0.90".to_string()),
+                    new_version: "2.0.95".to_string(),
+                },
+                CrateDelta {
+                    name: "rand".to_string(),
+                    old_version: Some("0.8.5".to_string()),
+                    new_version: "0.8.6".to_string(),
+                },
+                CrateDelta {
+                    name: "rand".to_string(),
+                    old_version: Some("0.9.0".to_string()),
+                    new_version: "0.9.1".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn compute_lockfile_deltas_prevents_new_major_from_stealing_upgrade_match() {
+        let old = vec![
+            LockedPackage {
+                name: "foo".to_string(),
+                version: "2.0.0".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "bar".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+        ];
+        let new = vec![
+            LockedPackage {
+                name: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "foo".to_string(),
+                version: "2.0.1".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+            LockedPackage {
+                name: "bar".to_string(),
+                version: "2.0.0".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            },
+        ];
+
+        let deltas = compute_lockfile_deltas(Some(&old), &new);
+        assert_eq!(
+            deltas,
+            vec![
+                CrateDelta {
+                    name: "foo".to_string(),
+                    old_version: None,
+                    new_version: "1.0.0".to_string(),
+                },
+                CrateDelta {
+                    name: "foo".to_string(),
+                    old_version: Some("2.0.0".to_string()),
+                    new_version: "2.0.1".to_string(),
+                },
+                CrateDelta {
+                    name: "bar".to_string(),
+                    old_version: Some("1.0.0".to_string()),
+                    new_version: "2.0.0".to_string(),
+                },
+            ]
         );
     }
 }
