@@ -18,7 +18,7 @@ use crate::model::{
     Severity,
 };
 use crate::rules::CustomRuleRunner;
-use crate::rules::bash_ast::{scan_install_script, scan_pkgbuild};
+use crate::rules::bash_ast::{extract_pkgbuild_install_value, scan_install_script, scan_pkgbuild};
 use crate::scoring::{apply_report_score, sort_packages_by_risk};
 
 // Base endpoint for AUR RPC v5 package metadata queries.
@@ -205,21 +205,6 @@ pub async fn fetch_aur_package_info<S: AsRef<str>>(
     Ok(all_results)
 }
 
-/// Extracts the quoted or unquoted right-hand token of a Bash variable assignment.
-fn extract_bash_value(rhs: &str) -> &str {
-    let rhs = rhs.trim_start();
-    if let Some(rest) = rhs.strip_prefix('"') {
-        return rest.split('"').next().unwrap_or("");
-    }
-    if let Some(rest) = rhs.strip_prefix('\'') {
-        return rest.split('\'').next().unwrap_or("");
-    }
-    // Unquoted value ends at whitespace, inline comment, or command separator.
-    rhs.split(|c: char| c.is_whitespace() || c == '#' || c == ';')
-        .next()
-        .unwrap_or("")
-}
-
 /// Rejects PKGBUILD filenames that try to traverse paths or inject URL parts.
 fn is_safe_cgit_filename(name: &str) -> bool {
     !name.is_empty()
@@ -231,39 +216,15 @@ fn is_safe_cgit_filename(name: &str) -> bool {
 
 /// Extracts and safely resolves an install= script filename from raw PKGBUILD text.
 pub fn extract_install_script_name(pkgbuild: &str, pkgname: &str, pkgbase: &str) -> Option<String> {
-    for raw_line in pkgbuild.lines() {
-        let line = raw_line.trim_start();
-        if line.starts_with('#') {
-            continue;
-        }
+    let resolved = extract_pkgbuild_install_value(pkgbuild, pkgname, pkgbase)?;
 
-        let Some(rhs) = line.strip_prefix("install=") else {
-            continue;
-        };
-
-        let raw_value = extract_bash_value(rhs);
-        if raw_value.is_empty() {
-            continue;
-        }
-
-        let resolved = raw_value
-            .replace("${pkgname}", pkgname)
-            .replace("$pkgname", pkgname)
-            .replace("${pkgbase}", pkgbase)
-            .replace("$pkgbase", pkgbase);
-
-        // Skip unresolved shell expressions (e.g., `$custom_var.install`) to stay zero-execution.
-        if resolved.contains('$') {
-            continue;
-        }
-
-        let cleaned = resolved.strip_prefix("./").unwrap_or(&resolved);
-        if is_safe_cgit_filename(cleaned) {
-            return Some(cleaned.to_string());
-        }
+    // Skip unresolved shell expressions (e.g., `$custom_var.install` or `$(...)`) to stay zero-execution.
+    if resolved.contains('$') {
+        return None;
     }
 
-    None
+    let cleaned = resolved.strip_prefix("./").unwrap_or(&resolved);
+    is_safe_cgit_filename(cleaned).then(|| cleaned.to_string())
 }
 
 /// Fetches a single raw text file from an AUR package's cgit repository.
@@ -1532,5 +1493,71 @@ build() {
         assert_eq!(pkg.files[1].findings.len(), 1);
         assert_eq!(pkg.files[1].findings[0].rule_id, "R-USER-A1");
         assert_eq!(pkg.files[1].findings[0].line, Some(2));
+    }
+
+    #[test]
+    fn extract_install_script_name_handles_ast_quoting_chaining_and_split_packages() {
+        let chained = r#"
+pkgname=demo
+pkgbase=demo-base
+    pkgname=demo; install="$pkgname".install # trailing comment
+"#;
+        assert_eq!(
+            extract_install_script_name(chained, "demo", "demo-base").as_deref(),
+            Some("demo.install")
+        );
+
+        let split_pkg = r#"
+pkgbase=suite
+pkgname=(suite-core suite-daemon)
+install=default.install
+
+package_suite-daemon() {
+    install="${pkgname}.install"
+}
+
+package_suite-core() {
+    install=core-only.install
+}
+"#;
+        assert_eq!(
+            extract_install_script_name(split_pkg, "suite-daemon", "suite").as_deref(),
+            Some("suite-daemon.install")
+        );
+        assert_eq!(
+            extract_install_script_name(split_pkg, "suite-core", "suite").as_deref(),
+            Some("core-only.install")
+        );
+    }
+
+    #[test]
+    fn extract_install_script_name_ignores_heredocs_wrong_funcs_single_quotes_and_var_prefixes() {
+        let decoy_heredoc = r#"
+pkgname=demo
+prepare() {
+    cat <<EOF > notes.txt
+install=fake.install
+EOF
+    install=build-only.install
+}
+build() {
+    install=ignored.install some_cmd
+}
+install="${pkgbase}.install"
+"#;
+        assert_eq!(
+            extract_install_script_name(decoy_heredoc, "demo", "demo-base").as_deref(),
+            Some("demo-base.install")
+        );
+
+        // Single quotes don't expand `$pkgname`, and `$pkgname_extra` is a different variable.
+        assert_eq!(
+            extract_install_script_name("install='$pkgname.install'\n", "demo", "demo"),
+            None
+        );
+        assert_eq!(
+            extract_install_script_name("install=\"$pkgname_extra.install\"\n", "demo", "demo"),
+            None
+        );
     }
 }

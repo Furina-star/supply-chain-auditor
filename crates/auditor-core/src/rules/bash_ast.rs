@@ -1018,6 +1018,169 @@ fn scan_common_shell_rules(root: Node<'_>, source: &str, findings: &mut Vec<Find
     });
 }
 
+/// Returns the enclosing Bash function name if node sits inside a function body.
+fn enclosing_function_name<'a>(mut node: Node<'a>, source: &'a str) -> Option<&'a str> {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "function_definition" {
+            return parent
+                .child_by_field_name("name")
+                .map(|name| node_text(name, source));
+        }
+        node = parent;
+    }
+    None
+}
+
+/// Evaluates a simple Bash scalar node, expanding `$pkgname`/`$pkgbase` without executing code.
+fn eval_bash_scalar_node(
+    node: Node<'_>,
+    source: &str,
+    pkgname: &str,
+    pkgbase: &str,
+    out: &mut String,
+) {
+    match node.kind() {
+        "raw_string" => {
+            // Single-quoted strings are literal in Bash — never expand variables inside them.
+            out.push_str(strip_outer_quotes(node_text(node, source)));
+        }
+        "string" => {
+            // Walk byte offsets inside `"..."` so literal text/whitespace around expansions
+            // is preserved intact while leaving command substitutions (`$(...)`) unexpanded.
+            let raw = node_text(node, source);
+            let inner_start = node.start_byte() + usize::from(raw.starts_with('"'));
+            let inner_end = node
+                .end_byte()
+                .saturating_sub(usize::from(raw.ends_with('"')));
+            let mut pos = inner_start;
+            let mut cursor = node.walk();
+
+            for child in node.named_children(&mut cursor) {
+                if matches!(child.kind(), "simple_expansion" | "expansion") {
+                    if child.start_byte() > pos
+                        && let Some(gap) = source.get(pos..child.start_byte())
+                    {
+                        out.push_str(gap);
+                    }
+                    eval_bash_scalar_node(child, source, pkgname, pkgbase, out);
+                    pos = child.end_byte();
+                }
+            }
+
+            if pos < inner_end
+                && let Some(tail) = source.get(pos..inner_end)
+            {
+                out.push_str(tail);
+            }
+        }
+        "concatenation" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                eval_bash_scalar_node(child, source, pkgname, pkgbase, out);
+            }
+        }
+        "simple_expansion" => {
+            let raw = node_text(node, source);
+            match raw.strip_prefix('$') {
+                Some("pkgname") => out.push_str(pkgname),
+                Some("pkgbase") => out.push_str(pkgbase),
+                _ => out.push_str(raw),
+            }
+        }
+        "expansion" => {
+            let raw = node_text(node, source);
+            let inner = raw
+                .strip_prefix("${")
+                .and_then(|rest| rest.strip_suffix('}'));
+            match inner {
+                Some("pkgname") => out.push_str(pkgname),
+                Some("pkgbase") => out.push_str(pkgbase),
+                _ => out.push_str(raw),
+            }
+        }
+        _ => {
+            // Covers `word`, `string_content`, or dynamic nodes like `$(...)`
+            // (which keep `$` so the caller rejects unresolved expressions).
+            out.push_str(node_text(node, source));
+        }
+    }
+}
+
+/// Extracts the raw `install=` value for `pkgname` from a PKGBUILD using the Bash AST.
+pub fn extract_pkgbuild_install_value(
+    pkgbuild: &str,
+    pkgname: &str,
+    pkgbase: &str,
+) -> Option<String> {
+    let tree = parse_bash(pkgbuild)?;
+    let mut top_level: Option<String> = None;
+    let mut pkg_func_override: Option<Option<String>> = None;
+
+    walk_tree(tree.root_node(), |node| {
+        if node.kind() != "variable_assignment" {
+            return;
+        }
+        let Some(name_node) = node.child_by_field_name("name") else {
+            return;
+        };
+        if node_text(name_node, pkgbuild) != "install" {
+            return;
+        }
+
+        // Skip prefix env assignments (`install=foo cmd`) and `local install=...` declarations.
+        if let Some(parent) = node.parent() {
+            if parent.kind() == "command" {
+                return;
+            }
+            if parent.kind() == "declaration_command"
+                && node_text(parent, pkgbuild)
+                    .trim_start()
+                    .starts_with("local")
+            {
+                return;
+            }
+        }
+
+        // Only top-level, `package()`, or matching split `package_<pkgname>()` set metadata.
+        // Ignoring `build()`/`prepare()` keeps helper variables from hijacking the install hook.
+        let is_pkg_override = match enclosing_function_name(node, pkgbuild) {
+            None => false,
+            Some("package") => true,
+            Some(func) if func.strip_prefix("package_") == Some(pkgname) => true,
+            Some(_) => return,
+        };
+
+        let evaluated = match node.child_by_field_name("value") {
+            None => None,
+            Some(value_node) if value_node.kind() == "array" => return,
+            Some(value_node) => {
+                // Only handle plain `install=...`, not `install+=...`?
+                let is_plain_assign = pkgbuild
+                    .get(name_node.end_byte()..value_node.start_byte())
+                    .is_some_and(|op| op.trim() == "=");
+                if !is_plain_assign {
+                    return;
+                }
+                let mut buf = String::new();
+                eval_bash_scalar_node(value_node, pkgbuild, pkgname, pkgbase, &mut buf);
+                let trimmed = buf.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+        };
+
+        if is_pkg_override {
+            pkg_func_override = Some(evaluated);
+        } else {
+            top_level = evaluated;
+        }
+    });
+
+    match pkg_func_override {
+        Some(val) => val,
+        None => top_level,
+    }
+}
+
 /// Inspects a raw PKGBUILD script with tree-sitter-bash and returns all findings.
 pub fn scan_pkgbuild(source: &str) -> Vec<Finding> {
     if source.trim().is_empty() {
