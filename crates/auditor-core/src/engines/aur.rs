@@ -30,6 +30,9 @@ const AUR_CGIT_PLAIN_URL: &str = "https://aur.archlinux.org/cgit/aur.git/plain";
 // Default timeout in seconds for AUR network requests.
 const AUR_HTTP_TIMEOUT_SECS: u64 = 15;
 
+// Maximum bytes read for a single AUR cgit text file (PKGBUILD or .install).
+const MAX_CGIT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 // User-Agent header sent to AUR endpoints.
 const AUR_USER_AGENT: &str = concat!("supply-chain-auditor/", env!("CARGO_PKG_VERSION"));
 
@@ -47,6 +50,12 @@ pub enum AurError {
 
     #[error("AUR server returned HTTP {status} for {url}")]
     HttpStatus { url: String, status: u16 },
+
+    #[error("AUR response from {url} exceeded {limit} byte limit")]
+    ResponseTooLarge { url: String, limit: usize },
+
+    #[error("Refusing to fetch unsafe AUR filename: {0}")]
+    UnsafeFilename(String),
 
     #[error("AUR RPC error: {0}")]
     Rpc(String),
@@ -118,11 +127,13 @@ pub struct AurFetchedFiles {
     pub install_script: Option<AurInstallScript>,
 }
 
-/// Creates a reusable HTTP client configured with a timeout and User-Agent.
+/// Creates a reusable HTTPS-only HTTP client with no redirects, a timeout, and User-Agent.
 pub fn build_aur_client() -> Result<Client, AurError> {
     Ok(Client::builder()
         .user_agent(AUR_USER_AGENT)
         .timeout(Duration::from_secs(AUR_HTTP_TIMEOUT_SECS))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
 
@@ -211,13 +222,14 @@ pub async fn fetch_aur_package_info<S: AsRef<str>>(
     Ok(all_results)
 }
 
-/// Rejects PKGBUILD filenames that try to traverse paths or inject URL parts.
+/// Allows only single-segment ASCII filenames (`[A-Za-z0-9._+-]`) with no leading dot or `..`.
 fn is_safe_cgit_filename(name: &str) -> bool {
     !name.is_empty()
+        && !name.starts_with('.')
         && !name.contains("..")
-        && !name.chars().any(|c| {
-            matches!(c, '/' | '\\' | '?' | '#' | '&') || c.is_whitespace() || c.is_control()
-        })
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
 }
 
 /// Extracts and safely resolves an install= script filename from raw PKGBUILD text.
@@ -233,12 +245,75 @@ pub fn extract_install_script_name(pkgbuild: &str, pkgname: &str, pkgbase: &str)
     is_safe_cgit_filename(cleaned).then(|| cleaned.to_string())
 }
 
+/// Fast-path check rejecting a `Content-Length` header larger than `limit`.
+fn check_declared_content_length(
+    declared: Option<u64>,
+    limit: usize,
+    url: &str,
+) -> Result<(), AurError> {
+    if let Some(len) = declared
+        && len > u64::try_from(limit).unwrap_or(u64::MAX)
+    {
+        return Err(AurError::ResponseTooLarge {
+            url: url.to_string(),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+/// Appends a response chunk into `buf`, failing if total bytes would exceed `limit`.
+fn push_capped_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+    url: &str,
+) -> Result<(), AurError> {
+    if buf.len().saturating_add(chunk.len()) > limit {
+        return Err(AurError::ResponseTooLarge {
+            url: url.to_string(),
+            limit,
+        });
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Streams a response body into a UTF-8 String while enforcing a hard `limit` byte cap.
+async fn read_response_text_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<String, AurError> {
+    let url = response.url().to_string();
+    check_declared_content_length(response.content_length(), limit, &url)?;
+
+    // Cap pre-allocation so a small valid header can't trigger an oversized initial Vec.
+    let initial_cap = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit).min(64 * 1024));
+    let mut bytes = Vec::with_capacity(initial_cap);
+
+    // Count streamed chunks even when Content-Length is missing or spoofed.
+    while let Some(chunk) = response.chunk().await? {
+        push_capped_chunk(&mut bytes, &chunk, limit, &url)?;
+    }
+
+    // Zero-copy conversion on valid UTF-8; lossy fallback avoids failing on legacy comments.
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
+}
+
 /// Fetches a single raw text file from an AUR package's cgit repository.
 async fn fetch_cgit_file(
     client: &Client,
     package_base: &str,
     filename: &str,
 ) -> Result<String, AurError> {
+    if !is_safe_cgit_filename(filename) {
+        return Err(AurError::UnsafeFilename(filename.to_string()));
+    }
+
     let url = format!("{AUR_CGIT_PLAIN_URL}/{filename}");
     let response = client
         .get(&url)
@@ -253,7 +328,7 @@ async fn fetch_cgit_file(
         });
     }
 
-    Ok(response.text().await?)
+    read_response_text_capped(response, MAX_CGIT_RESPONSE_BYTES).await
 }
 
 /// Fetches a package's raw PKGBUILD and optional .install script from AUR cgit.
@@ -1827,5 +1902,93 @@ checkdepends=('sketchy-helper-aur' 'aur-test-runner')
         assert_eq!(dep_findings[1].line, Some(5));
         assert!(dep_findings[1].message.contains("aur-test-runner"));
         assert!(dep_findings[1].message.contains("checkdepends"));
+    }
+
+    #[test]
+    fn is_safe_cgit_filename_enforces_strict_allowlist_and_blocks_traversal_and_percent_encoding() {
+        for valid in [
+            "PKGBUILD",
+            "my-pkg.install",
+            "foo_bar+1.2.install",
+            "tool99",
+        ] {
+            assert!(
+                is_safe_cgit_filename(valid),
+                "expected '{valid}' to be accepted"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            ".hidden.install",
+            "../PKGBUILD",
+            "foo..bar.install",
+            "%2e%2e%2fPKGBUILD",
+            "foo%20bar.install",
+            "sub/file.install",
+            "sub\\file.install",
+            "hook.install?h=evil",
+            "hook.install#frag",
+            "pkg@host.install",
+            "café.install",
+        ] {
+            assert!(
+                !is_safe_cgit_filename(invalid),
+                "expected '{invalid}' to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_aur_client_rejects_plain_http_urls() {
+        let client = build_aur_client().expect("client builds cleanly");
+        let err = client
+            .get("http://example.invalid/rpc/v5/info")
+            .send()
+            .await
+            .expect_err("plain HTTP must be rejected by https_only(true)");
+        assert!(
+            err.is_builder(),
+            "expected builder error for http scheme before any network I/O, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn cgit_response_cap_accepts_within_limit_and_rejects_oversized_bodies() {
+        let url = "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h=demo";
+
+        assert!(check_declared_content_length(None, MAX_CGIT_RESPONSE_BYTES, url).is_ok());
+        assert!(
+            check_declared_content_length(
+                Some(MAX_CGIT_RESPONSE_BYTES as u64),
+                MAX_CGIT_RESPONSE_BYTES,
+                url
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            check_declared_content_length(
+                Some(MAX_CGIT_RESPONSE_BYTES as u64 + 1),
+                MAX_CGIT_RESPONSE_BYTES,
+                url
+            ),
+            Err(AurError::ResponseTooLarge {
+                limit: MAX_CGIT_RESPONSE_BYTES,
+                ..
+            })
+        ));
+
+        let limit = 16;
+        let mut buf = Vec::new();
+        push_capped_chunk(&mut buf, b"pkgname=", limit, url).expect("first chunk fits");
+        push_capped_chunk(&mut buf, b"demo1234", limit, url).expect("exact limit fits");
+        assert_eq!(buf.len(), limit);
+
+        let err = push_capped_chunk(&mut buf, b"!", limit, url)
+            .expect_err("exceeding cap by 1 byte must fail");
+        assert!(matches!(err, AurError::ResponseTooLarge { limit: 16, .. }));
+        assert_eq!(buf.len(), limit);
     }
 }
