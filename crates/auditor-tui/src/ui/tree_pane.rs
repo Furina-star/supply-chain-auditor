@@ -22,7 +22,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) 
     };
 
     let total_pkgs = app.report.packages.len();
-    let count_label = if app.has_active_filter() {
+    let count_label = if app.scanning {
+        "...".to_string()
+    } else if app.has_active_filter() {
         format!("{}/{total_pkgs}", app.matching_package_count())
     } else {
         total_pkgs.to_string()
@@ -63,18 +65,24 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) 
 
     let rows = app.visible_rows();
     if rows.is_empty() {
-        let empty_text = if app.has_active_filter() {
-            format!(
-                " No packages match \"{}\".",
-                sanitize_terminal_text(app.search_query.trim())
+        let (empty_text, text_color) = if app.scanning {
+            let msg = app.scan_status.as_deref().unwrap_or("Scanning packages...");
+            (format!(" {}", sanitize_terminal_text(msg)), theme.accent)
+        } else if app.has_active_filter() {
+            (
+                format!(
+                    " No packages match \"{}\".",
+                    sanitize_terminal_text(app.search_query.trim())
+                ),
+                theme.fg_muted,
             )
         } else {
-            " No packages to audit.".to_string()
+            (" No packages to audit.".to_string(), theme.fg_muted)
         };
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 empty_text,
-                Style::default().fg(theme.fg_muted),
+                Style::default().fg(text_color),
             ))),
             inner,
         );
@@ -397,5 +405,34 @@ mod tests {
         }
         assert!(text.contains("DEPENDENCY TREE (0/5)"));
         assert!(text.contains("No packages match \"no-such-pkg\""));
+    }
+
+    #[test]
+    fn scanning_state_renders_progress_message_instead_of_empty_state() {
+        let theme = Theme::default();
+        let placeholder = auditor_core::model::AuditReport {
+            mode: AuditMode::Aur,
+            command: "audit aur".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut app = AppState::new(placeholder);
+        app.start_scanning("Scanning AUR packages...");
+
+        let buf = render_tree_buffer(&mut app, &theme);
+        let mut text = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+
+        assert!(text.contains("FLAGGED PACKAGES (...)"));
+        assert!(text.contains("Scanning AUR packages..."));
+        assert!(!text.contains("No packages to audit."));
     }
 }

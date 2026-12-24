@@ -104,6 +104,9 @@ pub struct AppState {
     last_tree_scroll: Option<(Instant, ScrollDir)>,
     pub status_message: Option<String>,
     pub status_kind: StatusKind,
+    pub scanning: bool,
+    // Persists across key presses (unlike transient 'status_message') while a live scan runs.
+    pub scan_status: Option<String>,
     pub quarantine: QuarantineList,
     // None keeps quarantine changes in-memory only.
     quarantine_path: Option<PathBuf>,
@@ -136,6 +139,8 @@ impl AppState {
             last_tree_scroll: None,
             status_message: None,
             status_kind: StatusKind::Info,
+            scanning: false,
+            scan_status: None,
             quarantine: QuarantineList::default(),
             quarantine_path: None,
             export_dir: None,
@@ -176,6 +181,14 @@ impl AppState {
         self.status_message = None;
     }
 
+    /// Marks the TUI as waiting on a live background scan with a progress label.
+    pub fn start_scanning(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        self.scanning = true;
+        self.scan_status = Some(msg.clone());
+        self.set_status(StatusKind::Info, msg);
+    }
+
     /// Marks every package present in `self.quarantine` as [`Decision::Quarantined`].
     fn sync_quarantined_decisions(&mut self) -> usize {
         let mode = self.report.mode;
@@ -209,6 +222,8 @@ impl AppState {
         self.search_active = false;
         self.search_query.clear();
         self.active_modal = None;
+        self.scanning = false;
+        self.scan_status = None;
 
         let quarantined_count = self.sync_quarantined_decisions();
         let unit = match self.report.mode {
@@ -1022,6 +1037,14 @@ impl AppState {
 
     /// Confirms the audit session and exits without aborting when no `CRITICAL` blocks remain.
     pub fn finish_session(&mut self) {
+        if self.scanning {
+            self.set_status(
+                StatusKind::Warn,
+                "Scan still in progress - wait for results or press x to abort",
+            );
+            return;
+        }
+
         let blocking = unresolved_critical_count(&self.report);
         if blocking > 0 {
             let noun = if blocking == 1 { "package" } else { "packages" };
@@ -2278,6 +2301,57 @@ mod tests {
 
         // Quarantining package 0 resolves the critical blocker, allowing `f` to finish cleanly.
         state.handle_key(key(KeyCode::Char('Q')));
+        state.handle_key(key(KeyCode::Char('f')));
+        assert!(state.should_quit);
+        assert_eq!(state.report.decision, Decision::Approved);
+    }
+
+    #[test]
+    fn finish_session_is_blocked_while_scanning_and_unblocks_after_apply_report() {
+        let placeholder = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut state = AppState::new(placeholder);
+        state.start_scanning("Scanning Cargo dependencies...");
+
+        assert!(state.scanning);
+        assert_eq!(
+            state.scan_status.as_deref(),
+            Some("Scanning Cargo dependencies...")
+        );
+
+        // Pressing `f` while scanning must be ignored instead of approving an empty placeholder.
+        state.handle_key(key(KeyCode::Char('f')));
+        assert!(!state.should_quit);
+        assert_eq!(state.report.decision, Decision::Pending);
+        assert_eq!(state.status_kind, StatusKind::Warn);
+        assert!(
+            state
+                .status_message
+                .as_deref()
+                .is_some_and(|msg| msg.contains("Scan still in progress"))
+        );
+
+        // Once the scan lands with a clean report, `scanning` clears and `f` finishes cleanly.
+        let clean = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        state.apply_report(clean);
+        assert!(!state.scanning);
+        assert_eq!(state.scan_status, None);
+
         state.handle_key(key(KeyCode::Char('f')));
         assert!(state.should_quit);
         assert_eq!(state.report.decision, Decision::Approved);

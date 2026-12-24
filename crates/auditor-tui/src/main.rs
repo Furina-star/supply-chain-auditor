@@ -293,7 +293,7 @@ async fn tui_event_loop(
     let (mut events, event_tx) = EventHandler::spawn();
 
     if let Some(job) = background_job {
-        app.set_status(StatusKind::Info, job.status_message());
+        app.start_scanning(job.status_message());
         tokio::spawn(async move {
             let outcome = match job.execute().await {
                 Ok(scanned) => AppEvent::AuditComplete {
