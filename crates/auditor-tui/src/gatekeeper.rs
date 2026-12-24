@@ -124,6 +124,11 @@ impl GatekeeperPlan {
 /// Builds a cargo gatekeeper command (cargo build or cargo update) with optional manifest path.
 pub fn build_cargo_command(action: CargoAction, manifest_path: Option<&Path>) -> GatekeeperCommand {
     let mut args = vec![action.subcommand().to_string()];
+
+    if action == CargoAction::Build {
+        // Pin execution to the exact Cargo.lock audited so Cargo can't silently resolve new versions.
+        args.push("--locked".to_string());
+    }
     if let Some(path) = manifest_path {
         args.push("--manifest-path".to_string());
         args.push(path.to_string_lossy().into_owned());
@@ -632,12 +637,12 @@ mod tests {
     #[test]
     fn build_cargo_command_handles_build_update_and_quoted_manifest_path() {
         let build = build_cargo_command(CargoAction::Build, None);
-        assert_eq!(build.preview(), "cargo build");
+        assert_eq!(build.preview(), "cargo build --locked");
 
         let std_cmd = build.to_std_command();
         assert_eq!(std_cmd.get_program(), OsStr::new("cargo"));
         let args: Vec<&OsStr> = std_cmd.get_args().collect();
-        assert_eq!(args, [OsStr::new("build")]);
+        assert_eq!(args, [OsStr::new("build"), OsStr::new("--locked")]);
 
         let update = build_cargo_command(
             CargoAction::Update,
@@ -778,7 +783,7 @@ mod tests {
         assert!(matches!(live_plan, GatekeeperPlan::Execute(_)));
         assert_eq!(
             live_plan.previews(),
-            vec!["cargo build --manifest-path demo/Cargo.toml"]
+            vec!["cargo build --locked --manifest-path demo/Cargo.toml"]
         );
     }
 
