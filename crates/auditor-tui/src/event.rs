@@ -33,6 +33,19 @@ pub struct EventHandler {
     reader: Option<JoinHandle<()>>,
 }
 
+/// Maps a raw crossterm terminal event into an 'AppEvent', dropping key release noise.
+fn map_terminal_event(ev: Event) -> Option<AppEvent> {
+    match ev {
+        // Forward Press and Repeat for held-key scrolling, while dropping Release events.
+        Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+            Some(AppEvent::Key(key))
+        }
+        Event::Mouse(mouse) => Some(AppEvent::Mouse(mouse)),
+        Event::Resize(_, _) => Some(AppEvent::Resize),
+        _ => None,
+    }
+}
+
 impl EventHandler {
     /// Spawns the background crossterm listener and returns the handler plus an event sender.
     pub fn spawn() -> (Self, mpsc::UnboundedSender<AppEvent>) {
@@ -54,13 +67,7 @@ impl EventHandler {
                     break;
                 };
 
-                let mapped = match ev {
-                    // Ignore key release/repeat noise on Windows terminals.
-                    Event::Key(key) if key.kind == KeyEventKind::Press => Some(AppEvent::Key(key)),
-                    Event::Mouse(mouse) => Some(AppEvent::Mouse(mouse)),
-                    Event::Resize(_, _) => Some(AppEvent::Resize),
-                    _ => None,
-                };
+                let mapped = map_terminal_event(ev);
 
                 if let Some(app_event) = mapped
                     && reader_tx.send(app_event).is_err()
@@ -98,5 +105,31 @@ impl Drop for EventHandler {
         if let Some(handle) = self.reader.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    use super::*;
+
+    fn key_event(code: KeyCode, kind: KeyEventKind) -> Event {
+        let mut key = KeyEvent::new(code, KeyModifiers::NONE);
+        key.kind = kind;
+        Event::Key(key)
+    }
+
+    #[test]
+    fn map_terminal_event_forwards_press_and_repeat_but_drops_release() {
+        assert!(matches!(
+            map_terminal_event(key_event(KeyCode::Char('j'), KeyEventKind::Press)),
+            Some(AppEvent::Key(k)) if k.kind == KeyEventKind::Press
+        ));
+        assert!(matches!(
+            map_terminal_event(key_event(KeyCode::Char('j'), KeyEventKind::Repeat)),
+            Some(AppEvent::Key(k)) if k.kind == KeyEventKind::Repeat
+        ));
+        assert!(map_terminal_event(key_event(KeyCode::Char('j'), KeyEventKind::Release)).is_none());
     }
 }

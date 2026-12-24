@@ -9,7 +9,9 @@ mod theme;
 mod ui;
 
 use std::io;
+use std::panic;
 use std::process::ExitCode;
+use std::sync::Once;
 
 use anyhow::{Context, Result, anyhow};
 use auditor_core::config::{
@@ -260,6 +262,20 @@ impl Drop for MouseCaptureGuard {
     }
 }
 
+/// Chains `DisableMouseCapture` ahead of the active panic hook once per process.
+fn install_mouse_cleanup_panic_hook() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let prev_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |panic_info| {
+            // Run before `ratatui::restore()` prints the panic so mouse escape
+            // codes don`t keep flooding the user's shell after a crash.
+            let _ = execute!(io::stdout(), DisableMouseCapture);
+            prev_hook(panic_info);
+        }));
+    });
+}
+
 /// Enters alternate-screen mode, runs the event loop, and always restores the terminal.
 async fn run_tui(
     report: AuditReport,
@@ -267,6 +283,7 @@ async fn run_tui(
     theme: &Theme,
 ) -> Result<TuiAuditOutcome> {
     let mut terminal = ratatui::init();
+    install_mouse_cleanup_panic_hook();
     let _mouse_guard = MouseCaptureGuard::enable().ok();
     let result = tui_event_loop(&mut terminal, report, background_job, theme).await;
     drop(_mouse_guard);

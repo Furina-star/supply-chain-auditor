@@ -14,7 +14,9 @@ use auditor_core::model::{
 
 use crate::gatekeeper::unresolved_critical_count;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 
@@ -314,14 +316,24 @@ impl AppState {
         self.report.packages.get(pkg_idx)?.files.get(file_idx)
     }
 
-    /// Handles one key press and updates UI state.
+    /// Handles one key press or repeat event and updates UI state.
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+
+        if !is_repeat
+            && key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
             self.abort();
             return;
         }
         if let Some(modal) = self.active_modal {
-            self.handle_modal_key(modal, key);
+            if !is_repeat {
+                self.handle_modal_key(modal, key);
+            }
             return;
         }
         if self.search_active {
@@ -337,7 +349,16 @@ impl AppState {
             return;
         }
 
+        // Navigation and scrolling respond to held-key repeats; destructive and
+        // toggle actions stay Press-only so holding a key never double-triggers.
         match key.code {
+            KeyCode::Char('j') | KeyCode::Down => self.move_down(),
+            KeyCode::Char('k') | KeyCode::Up => self.move_up(),
+            KeyCode::PageDown => self.page_down(),
+            KeyCode::PageUp => self.page_up(),
+            KeyCode::Char('n') => self.jump_finding(true),
+            KeyCode::Char('N') => self.jump_finding(false),
+            _ if is_repeat => {}
             KeyCode::Char('x') => self.abort(),
             KeyCode::Esc => {
                 if self.has_active_filter() {
@@ -347,10 +368,6 @@ impl AppState {
                 }
             }
             KeyCode::Tab => self.toggle_pane(),
-            KeyCode::Char('j') | KeyCode::Down => self.move_down(),
-            KeyCode::Char('k') | KeyCode::Up => self.move_up(),
-            KeyCode::PageDown => self.page_down(),
-            KeyCode::PageUp => self.page_up(),
             KeyCode::Home | KeyCode::Char('g') => self.jump_top(),
             KeyCode::End | KeyCode::Char('G') => self.jump_bottom(),
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -358,8 +375,6 @@ impl AppState {
                     self.toggle_expand();
                 }
             }
-            KeyCode::Char('n') => self.jump_finding(true),
-            KeyCode::Char('N') => self.jump_finding(false),
             KeyCode::Char('/') => self.start_search(),
             KeyCode::Char('a') => self.approve_selected(),
             KeyCode::Char('f') => self.finish_session(),
@@ -451,7 +466,11 @@ impl AppState {
 
     /// Handles text editing and confirmation keys while the inline `/` search bar is active.
     fn handle_search_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+        if !is_repeat
+            && key.code == KeyCode::Char('u')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
             let prev_file = self.active_file_indices();
             self.search_query.clear();
             self.sync_selection_after_filter(prev_file);
@@ -459,8 +478,9 @@ impl AppState {
         }
 
         match key.code {
-            KeyCode::Esc => self.clear_search(),
-            KeyCode::Enter => self.confirm_search(),
+            // Keep Esc/Enter Press-only so holding Esc doesn't exit search and abort the audit.
+            KeyCode::Esc if !is_repeat => self.clear_search(),
+            KeyCode::Enter if !is_repeat => self.confirm_search(),
             KeyCode::Backspace => {
                 let prev_file = self.active_file_indices();
                 self.search_query.pop();
@@ -2355,5 +2375,65 @@ mod tests {
         state.handle_key(key(KeyCode::Char('f')));
         assert!(state.should_quit);
         assert_eq!(state.report.decision, Decision::Approved);
+    }
+
+    fn repeat_key(code: KeyCode) -> KeyEvent {
+        let mut ev = key(code);
+        ev.kind = KeyEventKind::Repeat;
+        ev
+    }
+
+    #[test]
+    fn key_repeat_allows_navigation_and_search_editing_but_blocks_actions() {
+        let mut state = cargo_state();
+
+        // Navigation repeats move the tree cursor and scroll the diff pane smoothly.
+        state.handle_key(repeat_key(KeyCode::Char('j')));
+        assert_eq!(state.selected_row, 2);
+        state.handle_key(repeat_key(KeyCode::Char('k')));
+        assert_eq!(state.selected_row, 1);
+
+        state.active_pane = ActivePane::Diff;
+        state.handle_key(repeat_key(KeyCode::Down));
+        assert_eq!(state.diff_scroll, 1);
+        state.handle_key(repeat_key(KeyCode::Up));
+        assert_eq!(state.diff_scroll, 0);
+
+        // Destructive and toggle keys must ignore Repeat events.
+        state.active_pane = ActivePane::Tree;
+        state.selected_row = 3; // `macro-magic` (non-critical, normally 1-key approvable)
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('Q'),
+            KeyCode::Char('x'),
+            KeyCode::Char('f'),
+            KeyCode::Enter,
+            KeyCode::Char(' '),
+            KeyCode::Tab,
+            KeyCode::Char('?'),
+            KeyCode::Esc,
+        ] {
+            state.handle_key(repeat_key(code));
+        }
+        assert_eq!(state.report.packages[1].decision, Decision::Pending);
+        assert_eq!(state.report.decision, Decision::Pending);
+        assert_eq!(state.active_pane, ActivePane::Tree);
+        assert_eq!(state.active_modal, None);
+        assert!(!state.should_quit);
+
+        // Search editing allows Repeat for typing and Backspace, but keeps Esc/Enter Press-only.
+        state.handle_key(key(KeyCode::Char('/')));
+        state.handle_key(repeat_key(KeyCode::Char('a')));
+        state.handle_key(repeat_key(KeyCode::Char('b')));
+        assert_eq!(state.search_query, "ab");
+
+        state.handle_key(repeat_key(KeyCode::Backspace));
+        assert_eq!(state.search_query, "a");
+
+        state.handle_key(repeat_key(KeyCode::Enter));
+        state.handle_key(repeat_key(KeyCode::Esc));
+        assert!(state.search_active);
+        assert_eq!(state.search_query, "a");
+        assert!(!state.should_quit);
     }
 }
