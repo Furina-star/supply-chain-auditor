@@ -323,6 +323,7 @@ fn malicious_aur_pkgbuild_and_install_fixtures_detect_all_rules_against_cache() 
         maintainer: Some("mallory".to_string()),
         last_modified: Some(1_735_000_000),
         out_of_date: None,
+        ..Default::default()
     };
 
     let audited = audit_aur_package(&target, &info, Some(&loaded_cached), &fetched, &runner);

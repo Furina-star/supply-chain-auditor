@@ -918,6 +918,7 @@ mod tests {
                     maintainer: Some("alice".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: "pkgname=approved-pkg\npkgver=1.0.0\n".to_string(),
@@ -935,6 +936,7 @@ mod tests {
                     maintainer: Some("bob".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: "pkgname=stale-pkg\npkgver=2.0.0\n".to_string(),
@@ -949,6 +951,7 @@ mod tests {
                     maintainer: Some("carol".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: "pkgname=pending-pkg\npkgver=1.0.0\n".to_string(),
@@ -1021,6 +1024,7 @@ mod tests {
                     maintainer: Some("alice".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: exact_pkgbuild.to_string(),
@@ -1070,6 +1074,7 @@ mod tests {
                     maintainer: Some("alice".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: "pkgbase=suite\n".to_string(),
@@ -1084,6 +1089,7 @@ mod tests {
                     maintainer: Some("alice".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: "pkgbase=suite\n".to_string(),
@@ -1098,6 +1104,7 @@ mod tests {
                     maintainer: Some("bob".to_string()),
                     last_modified: None,
                     out_of_date: None,
+                    ..Default::default()
                 },
                 AurFetchedFiles {
                     pkgbuild: "pkgname=solo-pkg\n".to_string(),
@@ -1195,6 +1202,7 @@ mod tests {
                 maintainer: None,
                 last_modified: None,
                 out_of_date: None,
+                ..Default::default()
             },
             AurFetchedFiles {
                 pkgbuild: String::new(),
