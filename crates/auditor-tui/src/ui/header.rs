@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::app::{AppState, StatusKind};
+use crate::gatekeeper::has_unresolved_critical;
 use crate::theme::Theme;
 use crate::ui::{badge_text_style, sanitize_terminal_text};
 
@@ -141,7 +142,7 @@ fn gate_status<'a>(app: &'a AppState, theme: &Theme) -> (&'a str, ratatui::style
         return (msg, color);
     }
 
-    if app.report.has_critical() {
+    if has_unresolved_critical(&app.report) {
         let text = match app.report.mode {
             AuditMode::Cargo => "BLOCKED - before cargo build",
             AuditMode::Aur => "BLOCKED - awaiting decision",
@@ -199,5 +200,37 @@ mod tests {
         let buf = terminal.backend().buffer();
         // Right rounded border stays intact on row 1 (col 89).
         assert_eq!(buf[(89, 1)].symbol(), "│");
+    }
+
+    #[test]
+    fn gate_status_clears_block_once_critical_packages_are_resolved() {
+        use auditor_core::model::Decision;
+
+        let theme = Theme::default();
+        let mut app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+
+        // While critical package 0 is still pending, the header stays blocked.
+        assert_eq!(
+            gate_status(&app, &theme),
+            ("BLOCKED - before cargo build", theme.crit)
+        );
+
+        // Overriding and approving it clears the critical block.
+        app.report.packages[0].decision = Decision::Approved;
+        assert_eq!(
+            gate_status(&app, &theme),
+            ("READY - no critical blocks", theme.clean)
+        );
+
+        // Quarantining it also counts as resolved.
+        app.report.packages[0].decision = Decision::Quarantined;
+        assert_eq!(
+            gate_status(&app, &theme),
+            ("READY - no critical blocks", theme.clean)
+        );
     }
 }
