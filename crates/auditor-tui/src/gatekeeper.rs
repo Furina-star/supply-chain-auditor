@@ -3,8 +3,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::path::Path;
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use auditor_core::config::AurHelper;
 use auditor_core::engines::aur::{
@@ -19,8 +22,16 @@ pub enum GatekeeperError {
     #[error("No supported AUR helper (`paru`, `yay`, or `makepkg`) found in PATH")]
     NoAurHelper,
 
+    #[error(
+        "`makepkg` mode requires `git` in PATH to clone approved AUR packages (or install `paru`/`yay`)"
+    )]
+    MakepkgRequiresGit,
+
     #[error("Refusing to pass unsafe package name '{0}' to AUR helper")]
     UnsafePackageName(String),
+
+    #[error("Failed to create temporary build directory for `makepkg`: {0}")]
+    TempDirFailed(String),
 
     #[error("Failed to launch `{program}`: {message}")]
     SpawnFailed { program: String, message: String },
@@ -52,6 +63,7 @@ impl CargoAction {
 pub struct GatekeeperCommand {
     pub program: String,
     pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl GatekeeperCommand {
@@ -62,13 +74,21 @@ impl GatekeeperCommand {
             out.push(' ');
             out.push_str(shell_quote_arg(arg).as_ref());
         }
-        out
+        if let Some(dir) = &self.cwd {
+            let dir_str = dir.to_string_lossy();
+            format!("(cd {} && {out})", shell_quote_arg(&dir_str))
+        } else {
+            out
+        }
     }
 
     /// Converts this spec into a Command ready for execution.
     pub fn to_std_command(&self) -> Command {
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args);
+        if let Some(dir) = &self.cwd {
+            cmd.current_dir(dir);
+        }
         cmd
     }
 }
@@ -79,6 +99,8 @@ pub enum GatekeeperPlan {
     NothingToRun,
     DryRun(Vec<GatekeeperCommand>),
     Execute(Vec<GatekeeperCommand>),
+    // Clones and builds each deduplicated AUR `package_base` inside a fresh temp dir.
+    ExecuteMakepkg(Vec<String>),
 }
 
 impl GatekeeperPlan {
@@ -88,6 +110,12 @@ impl GatekeeperPlan {
             Self::NothingToRun => Vec::new(),
             Self::DryRun(commands) | Self::Execute(commands) => {
                 commands.iter().map(GatekeeperCommand::preview).collect()
+            }
+            Self::ExecuteMakepkg(bases) => {
+                let preview_root = default_makepkg_preview_root();
+                build_makepkg_commands(&preview_root, bases)
+                    .map(|cmds| cmds.iter().map(GatekeeperCommand::preview).collect())
+                    .unwrap_or_default()
             }
         }
     }
@@ -103,6 +131,7 @@ pub fn build_cargo_command(action: CargoAction, manifest_path: Option<&Path>) ->
     GatekeeperCommand {
         program: "cargo".to_string(),
         args,
+        cwd: None,
     }
 }
 
@@ -159,6 +188,85 @@ pub fn build_aur_commands<S: AsRef<str>>(
     build_aur_commands_for_resolved(resolved, validated)
 }
 
+/// Placeholder directory root shown in dry-run previews for `makepkg` builds.
+fn default_makepkg_preview_root() -> PathBuf {
+    env::temp_dir().join("supply-chain-auditor-makepkg")
+}
+
+/// Validates an AUR `package_base` before putting it into a git clone URL or build path.
+fn is_safe_makepkg_base(base: &str) -> bool {
+    is_safe_package_name(base)
+        && !base.starts_with('.')
+        && !base.contains("..")
+        && base
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'@'))
+}
+
+/// Maps approved AUR package names to deduplicated, validated `package_base` repo names.
+fn resolve_makepkg_bases(
+    approved: &[String],
+    aur_snapshots: &[(AurPackageInfo, AurFetchedFiles)],
+) -> Result<Vec<String>, GatekeeperError> {
+    let base_by_name: BTreeMap<&str, &str> = aur_snapshots
+        .iter()
+        .map(|(info, _)| (info.name.as_str(), info.package_base.as_str()))
+        .collect();
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut bases = Vec::with_capacity(approved.len());
+
+    for pkg in approved {
+        // Prefer the RPC `package_base` so split packages clone their shared repo once.
+        let candidate = base_by_name
+            .get(pkg.as_str())
+            .copied()
+            .unwrap_or(pkg.as_str())
+            .trim();
+        if !is_safe_makepkg_base(candidate) {
+            return Err(GatekeeperError::UnsafePackageName(candidate.to_string()));
+        }
+        if seen.insert(candidate.to_string()) {
+            bases.push(candidate.to_string());
+        }
+    }
+
+    Ok(bases)
+}
+
+/// Builds `git clone` + `makepkg -si` command pairs for each approved `package_base`.
+fn build_makepkg_commands(
+    build_root: &Path,
+    package_bases: &[String],
+) -> Result<Vec<GatekeeperCommand>, GatekeeperError> {
+    let mut commands = Vec::with_capacity(package_bases.len() * 2);
+
+    for base in package_bases {
+        if !is_safe_makepkg_base(base) {
+            return Err(GatekeeperError::UnsafePackageName(base.clone()));
+        }
+        let pkg_dir = build_root.join(base);
+        commands.push(GatekeeperCommand {
+            program: "git".to_string(),
+            args: vec![
+                "clone".to_string(),
+                "--depth=1".to_string(),
+                "--".to_string(),
+                format!("https://aur.archlinux.org/{base}.git"),
+                pkg_dir.to_string_lossy().into_owned(),
+            ],
+            cwd: None,
+        });
+        commands.push(GatekeeperCommand {
+            program: "makepkg".to_string(),
+            args: vec!["-si".to_string()],
+            cwd: Some(pkg_dir),
+        });
+    }
+
+    Ok(commands)
+}
+
 /// Builds AUR commands once AurHelper::Auto has resolved to a concrete tool.
 fn build_aur_commands_for_resolved(
     helper: AurHelper,
@@ -174,6 +282,7 @@ fn build_aur_commands_for_resolved(
             GatekeeperCommand {
                 program: "paru".to_string(),
                 args,
+                cwd: None,
             }
         }
         AurHelper::Yay => {
@@ -184,12 +293,13 @@ fn build_aur_commands_for_resolved(
             GatekeeperCommand {
                 program: "yay".to_string(),
                 args,
+                cwd: None,
             }
         }
-        AurHelper::Makepkg => GatekeeperCommand {
-            program: "makepkg".to_string(),
-            args: vec!["-si".to_string()],
-        },
+        AurHelper::Makepkg => {
+            let preview_root = default_makepkg_preview_root();
+            return build_makepkg_commands(&preview_root, &packages);
+        }
         AurHelper::Auto => return Err(GatekeeperError::NoAurHelper),
     };
 
@@ -202,12 +312,14 @@ pub fn build_plan(
     cargo_manifest: Option<&Path>,
     cargo_action: CargoAction,
     aur_helper: AurHelper,
+    aur_snapshots: &[(AurPackageInfo, AurFetchedFiles)],
 ) -> Result<GatekeeperPlan, GatekeeperError> {
     build_plan_with_probe(
         report,
         cargo_manifest,
         cargo_action,
         aur_helper,
+        aur_snapshots,
         command_in_path,
     )
 }
@@ -218,7 +330,8 @@ fn build_plan_with_probe<F>(
     cargo_manifest: Option<&Path>,
     cargo_action: CargoAction,
     aur_helper: AurHelper,
-    is_available: F,
+    aur_snapshots: &[(AurPackageInfo, AurFetchedFiles)],
+    mut is_available: F,
 ) -> Result<GatekeeperPlan, GatekeeperError>
 where
     F: FnMut(&str) -> bool,
@@ -249,7 +362,22 @@ where
                 }
                 validated.push(trimmed.to_string());
             }
-            let resolved = resolve_aur_helper_with(aur_helper, is_available)?;
+            let resolved = resolve_aur_helper_with(aur_helper, &mut is_available)?;
+            if resolved == AurHelper::Makepkg {
+                if !is_available("git") {
+                    return Err(GatekeeperError::MakepkgRequiresGit);
+                }
+                let bases = resolve_makepkg_bases(&validated, aur_snapshots)?;
+                return if report.dry_run {
+                    let preview_root = default_makepkg_preview_root();
+                    Ok(GatekeeperPlan::DryRun(build_makepkg_commands(
+                        &preview_root,
+                        &bases,
+                    )?))
+                } else {
+                    Ok(GatekeeperPlan::ExecuteMakepkg(bases))
+                };
+            }
             build_aur_commands_for_resolved(resolved, validated)?
         }
     };
@@ -311,6 +439,64 @@ pub fn execute_command(command: &GatekeeperCommand) -> Result<(), GatekeeperErro
 /// Runs all planned commands sequentially, stopping at the first failure.
 pub fn execute_commands(commands: &[GatekeeperCommand]) -> Result<(), GatekeeperError> {
     for command in commands {
+        execute_command(command)?;
+    }
+    Ok(())
+}
+
+/// Private temporary directory that removes cloned AUR repos automatically on drop.
+struct TempBuildDir(PathBuf);
+
+impl TempBuildDir {
+    /// Atomically creates a fresh `0o700` directory under the OS temp dir.
+    fn create() -> Result<Self, GatekeeperError> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+
+        // Atomic `create` (non-recursive) guarantees we never reuse an existing
+        // directory someone else pre-created inside `/tmp`.
+        for _ in 0..32 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("supply-chain-auditor-makepkg-{pid}-{seq}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(GatekeeperError::TempDirFailed(err.to_string())),
+            }
+        }
+
+        Err(GatekeeperError::TempDirFailed(
+            "exhausted unique temp directory attempts".to_string(),
+        ))
+    }
+
+    /// Returns the created temporary build directory path.
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempBuildDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Clones each approved AUR `package_base` into a clean temp dir and runs `makepkg -si`.
+pub fn execute_makepkg_packages(package_bases: &[String]) -> Result<(), GatekeeperError> {
+    if package_bases.is_empty() {
+        return Ok(());
+    }
+    let work_dir = TempBuildDir::create()?;
+    let commands = build_makepkg_commands(work_dir.path(), package_bases)?;
+    for command in &commands {
+        println!("Running: {}", command.preview());
         execute_command(command)?;
     }
     Ok(())
@@ -498,7 +684,22 @@ mod tests {
 
         let makepkg =
             build_aur_commands(AurHelper::Makepkg, &["yay-bin"]).expect("makepkg command builds");
-        assert_eq!(makepkg[0].preview(), "makepkg -si");
+        assert_eq!(makepkg.len(), 2);
+        assert_eq!(makepkg[0].program, "git");
+        assert!(
+            makepkg[0]
+                .args
+                .iter()
+                .any(|arg| arg == "https://aur.archlinux.org/yay-bin.git")
+        );
+        assert_eq!(makepkg[1].program, "makepkg");
+        assert_eq!(makepkg[1].args, vec!["-si"]);
+        assert!(
+            makepkg[1]
+                .cwd
+                .as_deref()
+                .is_some_and(|dir| dir.ends_with("yay-bin"))
+        );
 
         for bad in ["", "   ", "--noconfirm", "foo bar", "../evil", "pkg\nrm"] {
             assert!(matches!(
@@ -517,7 +718,7 @@ mod tests {
         );
         aborted.decision = Decision::Aborted;
         assert_eq!(
-            build_plan(&aborted, None, CargoAction::Build, AurHelper::Auto),
+            build_plan(&aborted, None, CargoAction::Build, AurHelper::Auto, &[]),
             Ok(GatekeeperPlan::NothingToRun)
         );
 
@@ -530,7 +731,13 @@ mod tests {
             ],
         );
         assert_eq!(
-            build_plan(&pending_only, None, CargoAction::Build, AurHelper::Paru),
+            build_plan(
+                &pending_only,
+                None,
+                CargoAction::Build,
+                AurHelper::Paru,
+                &[],
+            ),
             Ok(GatekeeperPlan::NothingToRun)
         );
 
@@ -543,11 +750,15 @@ mod tests {
                 package("paru-bin", Decision::Approved),
             ],
         );
-        let plan =
-            build_plan_with_probe(&dry_aur, None, CargoAction::Build, AurHelper::Auto, |bin| {
-                bin == "yay"
-            })
-            .expect("dry-run plan builds");
+        let plan = build_plan_with_probe(
+            &dry_aur,
+            None,
+            CargoAction::Build,
+            AurHelper::Auto,
+            &[],
+            |bin| bin == "yay",
+        )
+        .expect("dry-run plan builds");
         assert!(matches!(plan, GatekeeperPlan::DryRun(_)));
         assert_eq!(plan.previews(), vec!["yay -S -- yay-bin paru-bin"]);
 
@@ -561,6 +772,7 @@ mod tests {
             Some(Path::new("demo/Cargo.toml")),
             CargoAction::Build,
             AurHelper::Auto,
+            &[],
         )
         .expect("live cargo plan builds");
         assert!(matches!(live_plan, GatekeeperPlan::Execute(_)));
@@ -631,12 +843,14 @@ mod tests {
         let ok_cmd = GatekeeperCommand {
             program: "cargo".to_string(),
             args: vec!["--version".to_string()],
+            cwd: None,
         };
         assert_eq!(execute_commands_quiet(&[ok_cmd]), Ok(()));
 
         let fail_cmd = GatekeeperCommand {
             program: "cargo".to_string(),
             args: vec!["--definitely-invalid-flag-xyz".to_string()],
+            cwd: None,
         };
         assert!(matches!(
             execute_commands_quiet(&[fail_cmd]),
@@ -646,6 +860,7 @@ mod tests {
         let missing_cmd = GatekeeperCommand {
             program: "__supply_chain_auditor_missing_binary__".to_string(),
             args: Vec::new(),
+            cwd: None,
         };
         assert!(matches!(
             execute_commands_quiet(&[missing_cmd]),
@@ -829,5 +1044,191 @@ mod tests {
                 .map(|s| s.content.as_str()),
             Some(exact_install)
         );
+    }
+    #[test]
+    fn makepkg_plan_clones_deduplicated_package_bases_and_sets_build_cwd() {
+        let audit = report(
+            AuditMode::Aur,
+            true,
+            vec![
+                package("suite-core", Decision::Approved),
+                package("suite-daemon", Decision::Approved),
+                package("solo-pkg", Decision::Approved),
+            ],
+        );
+        let snapshots = vec![
+            (
+                AurPackageInfo {
+                    name: "suite-core".to_string(),
+                    package_base: "suite".to_string(),
+                    version: "1.0.0".to_string(),
+                    maintainer: Some("alice".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: "pkgbase=suite\n".to_string(),
+                    install_script: None,
+                },
+            ),
+            (
+                AurPackageInfo {
+                    name: "suite-daemon".to_string(),
+                    package_base: "suite".to_string(),
+                    version: "1.0.0".to_string(),
+                    maintainer: Some("alice".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: "pkgbase=suite\n".to_string(),
+                    install_script: None,
+                },
+            ),
+            (
+                AurPackageInfo {
+                    name: "solo-pkg".to_string(),
+                    package_base: "solo-pkg".to_string(),
+                    version: "1.0.0".to_string(),
+                    maintainer: Some("bob".to_string()),
+                    last_modified: None,
+                    out_of_date: None,
+                },
+                AurFetchedFiles {
+                    pkgbuild: "pkgname=solo-pkg\n".to_string(),
+                    install_script: None,
+                },
+            ),
+        ];
+
+        let dry_plan = build_plan_with_probe(
+            &audit,
+            None,
+            CargoAction::Build,
+            AurHelper::Auto,
+            &snapshots,
+            |bin| matches!(bin, "makepkg" | "git"),
+        )
+        .expect("makepkg dry-run plan should build");
+
+        let GatekeeperPlan::DryRun(cmds) = dry_plan else {
+            panic!("expected DryRun plan, got {dry_plan:?}");
+        };
+        // Split packages `suite-core` + `suite-daemon` collapse to one `suite` clone + build.
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds[0].program, "git");
+        assert!(cmds[0].cwd.is_none());
+        assert!(
+            cmds[0]
+                .args
+                .iter()
+                .any(|arg| arg == "https://aur.archlinux.org/suite.git")
+        );
+
+        assert_eq!(cmds[1].program, "makepkg");
+        assert_eq!(cmds[1].args, vec!["-si"]);
+        let suite_dir = cmds[1].cwd.as_deref().expect("makepkg must set cwd");
+        assert!(suite_dir.ends_with("suite"));
+        assert_eq!(cmds[1].to_std_command().get_current_dir(), Some(suite_dir));
+        assert!(cmds[1].preview().starts_with("(cd "));
+        assert!(cmds[1].preview().ends_with(" && makepkg -si)"));
+
+        assert!(
+            cmds[2]
+                .args
+                .iter()
+                .any(|arg| arg == "https://aur.archlinux.org/solo-pkg.git")
+        );
+        assert!(
+            cmds[3]
+                .cwd
+                .as_deref()
+                .is_some_and(|dir| dir.ends_with("solo-pkg"))
+        );
+
+        let mut live_audit = audit;
+        live_audit.dry_run = false;
+        let live_plan = build_plan_with_probe(
+            &live_audit,
+            None,
+            CargoAction::Build,
+            AurHelper::Makepkg,
+            &snapshots,
+            |bin| bin == "git",
+        )
+        .expect("makepkg live plan should build");
+        assert_eq!(
+            live_plan,
+            GatekeeperPlan::ExecuteMakepkg(vec!["suite".to_string(), "solo-pkg".to_string()])
+        );
+    }
+
+    #[test]
+    fn makepkg_plan_errors_when_git_is_missing_or_package_base_is_unsafe() {
+        let audit = report(
+            AuditMode::Aur,
+            false,
+            vec![package("yay-bin", Decision::Approved)],
+        );
+        assert_eq!(
+            build_plan_with_probe(
+                &audit,
+                None,
+                CargoAction::Build,
+                AurHelper::Auto,
+                &[],
+                |bin| bin == "makepkg",
+            ),
+            Err(GatekeeperError::MakepkgRequiresGit)
+        );
+
+        let bad_snapshots = vec![(
+            AurPackageInfo {
+                name: "yay-bin".to_string(),
+                package_base: "../escape".to_string(),
+                version: "1.0.0".to_string(),
+                maintainer: None,
+                last_modified: None,
+                out_of_date: None,
+            },
+            AurFetchedFiles {
+                pkgbuild: String::new(),
+                install_script: None,
+            },
+        )];
+        assert!(matches!(
+            build_plan_with_probe(
+                &audit,
+                None,
+                CargoAction::Build,
+                AurHelper::Makepkg,
+                &bad_snapshots,
+                |bin| bin == "git",
+            ),
+            Err(GatekeeperError::UnsafePackageName(_))
+        ));
+    }
+
+    #[test]
+    fn temp_build_dir_creates_private_directory_and_cleans_up_on_drop() {
+        let dir_path = {
+            let work_dir = TempBuildDir::create().expect("temp build dir should create");
+            let path = work_dir.path().to_path_buf();
+            assert!(path.is_dir());
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path)
+                    .expect("temp dir metadata")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
+
+            path
+        };
+
+        assert!(!dir_path.exists());
     }
 }

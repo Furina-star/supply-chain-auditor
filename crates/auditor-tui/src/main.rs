@@ -31,8 +31,8 @@ use crate::app::{AppState, StatusKind};
 use crate::cli::{AuditTarget, Cli, Command, ThemeChoice};
 use crate::event::{AppEvent, EventHandler};
 use crate::gatekeeper::{
-    CargoAction, GatekeeperPlan, build_plan, execute_commands, has_unresolved_critical,
-    save_approved_aur_revisions,
+    CargoAction, GatekeeperPlan, build_plan, execute_commands, execute_makepkg_packages,
+    has_unresolved_critical, save_approved_aur_revisions,
 };
 use crate::theme::Theme;
 
@@ -111,27 +111,36 @@ async fn run(args: &Cli) -> Result<ExitCode> {
             cargo_manifest_path(args),
             CargoAction::Build,
             app_config.aur_helper,
+            &aur_snapshots,
         )?;
-        match &plan {
-            GatekeeperPlan::NothingToRun => {}
+        let executed = match &plan {
+            GatekeeperPlan::NothingToRun => false,
             GatekeeperPlan::DryRun(_) => {
                 for preview in plan.previews() {
                     println!("[dry-run] {preview}");
                 }
+                false
             }
             GatekeeperPlan::Execute(commands) => {
                 for preview in plan.previews() {
                     println!("Running: {preview}");
                 }
                 execute_commands(commands)?;
-                if final_report.mode == AuditMode::Aur
-                    && let Some(cache_root) = default_aur_cache_dir()
-                    && let Err(err) =
-                        save_approved_aur_revisions(&cache_root, &final_report, &aur_snapshots)
-                {
-                    eprintln!("warning: failed to update AUR revision cache: {err}");
-                }
+                true
             }
+            GatekeeperPlan::ExecuteMakepkg(bases) => {
+                execute_makepkg_packages(bases)?;
+                true
+            }
+        };
+
+        if executed
+            && final_report.mode == AuditMode::Aur
+            && let Some(cache_root) = default_aur_cache_dir()
+            && let Err(err) =
+                save_approved_aur_revisions(&cache_root, &final_report, &aur_snapshots)
+        {
+            eprintln!("warning: failed to update AUR revision cache: {err}");
         }
     }
 
