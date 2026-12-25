@@ -8,6 +8,8 @@ mod gatekeeper;
 mod theme;
 mod ui;
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io;
 use std::panic;
 use std::process::ExitCode;
@@ -50,10 +52,116 @@ async fn main() -> ExitCode {
     match run(&args).await {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            eprintln!("error: {}", sanitize_cli_output(&format!("{err:#}")));
             ExitCode::from(EXIT_ERROR)
         }
     }
+}
+
+/// True when `ch` is a Unicode BiDi control or zero-width spoofing character.
+const fn is_cli_spoofing_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Consumes an ECMA-48 CSI (`ESC [` or `0x9B`) sequence without swallowing following lines.
+fn skip_csi_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&next) = chars.peek() {
+        if ('\x20'..='\x3f').contains(&next) {
+            chars.next();
+        } else if ('\x40'..='\x7E').contains(&next) {
+            chars.next();
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Consumes a string-terminated escape sequence (OSC/DCS/SOS/PM/APC) until ST or optional BEL.
+fn skip_string_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, allow_bel: bool) {
+    while let Some(next) = chars.next() {
+        if (allow_bel && next == '\x07') || next == '\u{009C}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+/// Strips ANSI/OSC escape sequences and neutralizes control or BiDi chars before CLI printing.
+fn sanitize_cli_output(input: &str) -> Cow<'_, str> {
+    let needs_sanitizing = input
+        .chars()
+        .any(|ch| (ch.is_control() && ch != '\n' && ch != '\t') || is_cli_spoofing_char(ch));
+    if !needs_sanitizing {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1B' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi_sequence(&mut chars);
+                }
+                Some(']') => {
+                    chars.next();
+                    skip_string_sequence(&mut chars, true);
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_string_sequence(&mut chars, false);
+                }
+                Some(next) if ('\x20'..='\x7E').contains(&next) => {
+                    // Consume 2-byte / intermediate ESC sequences (e.g. `ESC c`, `ESC ( B`).
+                    chars.next();
+                    if ('\x20'..='\x2F').contains(&next) {
+                        while let Some(&c) = chars.peek() {
+                            chars.next();
+                            if ('\x30'..='\x7E').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI (`0x9B`) and string sequences (`0x90`, `0x98`, `0x9D`, `0x9E`, `0x9F`).
+            '\u{009B}' => skip_csi_sequence(&mut chars),
+            '\u{009D}' => skip_string_sequence(&mut chars, true),
+            '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                skip_string_sequence(&mut chars, false);
+            }
+            '\r' => {
+                // Normalize CRLF cleanly while neutralizing lone `\r` line-overwrite attempts.
+                if chars.peek() != Some(&'\n') {
+                    out.push('\u{FFFD}');
+                }
+            }
+            '\n' | '\t' => out.push(ch),
+            c if is_cli_spoofing_char(c) => {
+                let _ = write!(out, "[U+{:04X}]", u32::from(c));
+            }
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+
+    Cow::Owned(out)
 }
 
 /// Dispatches CLI arguments to headless JSON output or the TUI.
@@ -67,7 +175,10 @@ async fn run(args: &Cli) -> Result<ExitCode> {
     let app_config = match load_config() {
         Ok(config) => config,
         Err(err) => {
-            eprintln!("warning: {err}; using default config");
+            eprintln!(
+                "warning: {}",
+                sanitize_cli_output(&format!("{err}; using default config"))
+            );
             AppConfig::default()
         }
     };
@@ -119,13 +230,13 @@ async fn run(args: &Cli) -> Result<ExitCode> {
             GatekeeperPlan::NothingToRun => false,
             GatekeeperPlan::DryRun(_) => {
                 for preview in plan.previews() {
-                    println!("[dry-run] {preview}");
+                    println!("[dry-run] {}", sanitize_cli_output(&preview));
                 }
                 false
             }
             GatekeeperPlan::Execute(commands) => {
                 for preview in plan.previews() {
-                    println!("Running: {preview}");
+                    println!("Running: {}", sanitize_cli_output(&preview));
                 }
                 execute_commands(commands)?;
                 true
@@ -142,7 +253,10 @@ async fn run(args: &Cli) -> Result<ExitCode> {
             && let Err(err) =
                 save_approved_aur_revisions(&cache_root, &final_report, &aur_snapshots)
         {
-            eprintln!("warning: failed to update AUR revision cache: {err}");
+            eprintln!(
+                "warning: {}",
+                sanitize_cli_output(&format!("failed to update AUR revision cache: {err}"))
+            );
         }
     }
 
@@ -510,5 +624,27 @@ mod tests {
             }],
         });
         assert_eq!(exit_code_for_report(&report), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn sanitize_cli_output_strips_ansi_osc_escapes_and_neutralizes_control_and_bidi_chars() {
+        assert!(matches!(
+            sanitize_cli_output("clean error: line 1\n\tindented"),
+            Cow::Borrowed("clean error: line 1\n\tindented")
+        ));
+
+        // Strips OSC 52 clipboard hijacks (BEL- and ST-terminated) and CSI SGR/clear codes.
+        let injected = "failed: \x1b]52;c;SGVsbG8=\x07\x1b[31mspoofed\x1b[0m \x1b]0;title\x1b\\ok";
+        assert_eq!(sanitize_cli_output(injected), "failed: spoofed ok");
+
+        // Strips 8-bit C1 CSI/OSC, normalizes CRLF, neutralizes lone CR/NUL, and shows BiDi.
+        let tricky = "\u{009B}2J\u{009D}0;bad\u{009C}a\r\nb\rc\x00\u{202E}d";
+        assert_eq!(
+            sanitize_cli_output(tricky),
+            "a\nb\u{FFFD}c\u{FFFD}[U+202E]d"
+        );
+
+        // Malformed CSI stops before newline instead of swallowing subsequent lines.
+        assert_eq!(sanitize_cli_output("\x1b[31\nsafe"), "\nsafe");
     }
 }
