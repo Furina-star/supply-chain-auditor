@@ -1,5 +1,7 @@
 //! Core static analysis library for auditing Cargo crates and AUR packages.
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod diff;
 pub mod engines;

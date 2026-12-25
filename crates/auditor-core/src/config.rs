@@ -303,10 +303,17 @@ pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
     let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     let write_result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Note... setting 0o600 directly on OpenOptions avoids any brief
+            // 0o644 window before a separate chmod.
+            // quarantine.toml and aur-cache live on potentially shared Unix boxes.
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
         drop(file);
@@ -632,5 +639,47 @@ message = "Unsafe transmute detected"
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
         assert!(!leftover_tmp, "unexpected leftover temp file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_state_writes_restrict_quarantine_and_aur_cache_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::engines::aur::{AurFetchedFiles, CachedAurRevision, save_cached_revision};
+
+        let dir = TestTempDir::new("unix-mode-0600");
+        let quarantine_path = dir.path().join("quarantine.toml");
+
+        let mut list = QuarantineList::default();
+        list.add(AuditMode::Cargo, "evil-crate");
+        save_quarantine_to_path(&quarantine_path, &list).expect("save quarantine.toml");
+
+        let q_mode = fs::metadata(&quarantine_path)
+            .expect("quarantine metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(q_mode, 0o600);
+
+        let cache_root = dir.path().join("aur-cache");
+        let rev = CachedAurRevision {
+            version: "1.0.0-1".to_string(),
+            maintainer: Some("alice".to_string()),
+            files: AurFetchedFiles {
+                pkgbuild: "pkgname=demo\n".to_string(),
+                install_script: None,
+            },
+        };
+        save_cached_revision(&cache_root, "demo", &rev).expect("save aur cache");
+
+        for file in ["PKGBUILD", "metadata.toml"] {
+            let mode = fs::metadata(cache_root.join("demo").join(file))
+                .expect("cached file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "expected 0o600 on cached {file}");
+        }
     }
 }

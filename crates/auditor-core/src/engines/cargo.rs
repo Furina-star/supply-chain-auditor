@@ -1007,6 +1007,82 @@ pub fn audit_git_package(
     }
 }
 
+/// Best-effort 1-based line lookup for a TOML key inside `.cargo/config.toml`.
+fn find_cargo_config_key_line(content: &str, key: &str) -> u32 {
+    for (idx, raw_line) in content.lines().enumerate() {
+        let trimmed = raw_line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(key)
+            && rest.trim_start().starts_with('=')
+            && let Some(line) = idx.checked_add(1).and_then(|n| u32::try_from(n).ok())
+        {
+            return line;
+        }
+    }
+    1
+}
+
+/// Checks a workspace-local `.cargo/config.toml` (or legacy `.cargo/config`) for compiler overrides.
+pub fn audit_local_cargo_config(workspace_root: &Path) -> Option<PackageAudit> {
+    // Only inspect the repo-local `.cargo/` folder here, not
+    // `~/.cargo/config.toml`, otherwise anyone using sccache globally would
+    // get spammed with false positives on every scan.
+    let candidates = [".cargo/config.toml", ".cargo/config"];
+    let (rel_path, content) = candidates.into_iter().find_map(|rel| {
+        let full = workspace_root.join(rel);
+        fs::read_to_string(full).ok().map(|text| (rel, text))
+    })?;
+
+    // Just in case or i'm not sure if malformed local configs should hard-fail here so it's safer to
+    // let `cargo metadata` own TOML syntax errors and just bail cleanly if unparseable.
+    let parsed: toml::Value = toml::from_str(&content).ok()?;
+    let build = parsed.get("build")?.as_table()?;
+
+    let mut findings = Vec::new();
+    for key in ["rustc", "rustc-wrapper", "rustc-workspace-wrapper"] {
+        let Some(value) = build
+            .get(key)
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+
+        findings.push(Finding {
+            rule_id: "R-CFG01".to_string(),
+            severity: Severity::Warn,
+            analyzer: AnalyzerKind::Metadata,
+            line: Some(find_cargo_config_key_line(&content, key)),
+            message: format!(
+                "Local `{rel_path}` overrides `build.{key}` = `{value}`; runs arbitrary binary during cargo build"
+            ),
+        });
+    }
+
+    if findings.is_empty() {
+        return None;
+    }
+
+    let mut hunks = unified_diff(None, &content, DEFAULT_CONTEXT_LINES);
+    ensure_finding_hunks(&mut hunks, &content, &findings, DEFAULT_CONTEXT_LINES);
+
+    Some(PackageAudit {
+        name: rel_path.to_string(),
+        old_version: None,
+        new_version: "local".to_string(),
+        dependency_path: Vec::new(),
+        status_note: Some("cargo config".to_string()),
+        decision: Decision::Pending,
+        files: vec![FileAudit {
+            path: rel_path.to_string(),
+            is_new: true,
+            analyzer: AnalyzerKind::Metadata,
+            hunks,
+            findings,
+        }],
+    })
+}
+
 /// Normalizes a manifest path argument so passing either a directory or `Cargo.toml` works.
 fn resolve_manifest_path(path: &Path) -> PathBuf {
     if path.is_dir() {
@@ -1125,6 +1201,10 @@ pub fn audit_cargo(options: &CargoAuditOptions) -> Result<AuditReport, CargoAudi
     for git_delta in &git_deltas {
         let graph_info = graph_map.get(&(git_delta.name.clone(), git_delta.new_version.clone()));
         packages.push(audit_git_package(git_delta, graph_info));
+    }
+
+    if let Some(config_pkg) = audit_local_cargo_config(workspace_root) {
+        packages.push(config_pkg);
     }
 
     sort_packages_by_risk(&mut packages);
@@ -1977,5 +2057,35 @@ source = "git+https://example.invalid/fresh-git#aaaaaaaaaaaaaaaa"
         apply_report_score(&mut report);
         assert_eq!(report.risk_score, 12);
         assert_eq!(report.risk_band, RiskBand::Low);
+    }
+
+    #[test]
+    fn audit_local_cargo_config_warns_on_rustc_and_wrapper_overrides() {
+        let dir = crate::config::tests::TestTempDir::new("cargo-config-warn");
+        let cargo_dir = dir.path().join(".cargo");
+        fs::create_dir_all(&cargo_dir).expect("create .cargo dir");
+
+        // Benign build settings shouldn't trigger any warning.
+        fs::write(cargo_dir.join("config.toml"), "[build]\njobs = 4\n")
+            .expect("write benign config");
+        assert!(audit_local_cargo_config(dir.path()).is_none());
+
+        // Overriding `rustc` or `rustc-wrapper` inside a cloned repo warrants a warning.
+        let sketchy = "[build]\nrustc = \"./fake-rustc.sh\"\nrustc-wrapper = \"./wrap.sh\"\n";
+        fs::write(cargo_dir.join("config.toml"), sketchy).expect("write override config");
+
+        let pkg = audit_local_cargo_config(dir.path()).expect("override config should warn");
+        assert_eq!(pkg.name, ".cargo/config.toml");
+        assert_eq!(pkg.status_note.as_deref(), Some("cargo config"));
+        assert_eq!(pkg.files.len(), 1);
+        assert_eq!(pkg.files[0].findings.len(), 2);
+        assert!(
+            pkg.files[0]
+                .findings
+                .iter()
+                .all(|f| f.rule_id == "R-CFG01" && f.severity == Severity::Warn)
+        );
+        assert_eq!(pkg.files[0].findings[0].line, Some(2));
+        assert_eq!(pkg.files[0].findings[1].line, Some(3));
     }
 }

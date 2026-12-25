@@ -1,5 +1,7 @@
 //! Interactive Ratatui gatekeeper and CLI entry point for supply-chain-auditor.
 
+#![forbid(unsafe_code)]
+
 mod app;
 mod cli;
 mod demo;
