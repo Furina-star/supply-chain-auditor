@@ -139,7 +139,9 @@ pub fn ensure_finding_hunks(
     missing_lines.sort_unstable();
     missing_lines.dedup();
 
-    // Expand each missing line by +/- context_lines and merge overlapping ranges (1-based inclusive).
+    // Expand each missing line by +/- context_lines (1-based inclusive) and merge
+    // overlapping or back-to-back ranges (`<= last_end + 1`) so we don't emit
+    // awkward adjacent hunks with zero lines between them.
     let mut windows: Vec<(usize, usize)> = Vec::new();
     for line_no in missing_lines {
         let start = line_no.saturating_sub(context_lines).max(1);
@@ -154,7 +156,9 @@ pub fn ensure_finding_hunks(
         windows.push((start, end));
     }
 
-    // Subtract lines already covered by existing hunks so no `new_line` renders twice.
+    // Carve out any lines already present in existing hunks...
+    // if a `new_line` ends up in two hunks, the diff pane and scrollbar markers
+    // will anchor and render the same finding twice.
     for (start, end) in windows {
         let mut seg_start: Option<usize> = None;
         for line_no in start..=end {
@@ -195,7 +199,9 @@ pub fn ensure_finding_hunks(
         }
     }
 
-    // Keep hunks in top-to-bottom source order for predictable TUI scrolling.
+    // Sort hunks top-to-bottom for TUI scrolling. Worth noting, deletion-only hunks
+    // have no `new_line`, so falling back to `old_line` keeps them roughly in place...
+    // not perfect if the file shifted a lot, but good enough for display order.
     hunks.sort_by_key(|hunk| {
         hunk.lines
             .iter()

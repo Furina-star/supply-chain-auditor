@@ -38,6 +38,8 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
         }
     }
 
+    // `fmt::Write` on a `String` is infallible in practice, so `let _ =` below
+    // just skips boilerplate `.unwrap()` calls on every line.
     let mut out = String::with_capacity(512);
     let _ = writeln!(out, "# Supply-Chain Audit Report");
     let _ = writeln!(out);
@@ -118,7 +120,8 @@ pub fn export_report_markdown(report: &AuditReport) -> String {
                 if let Some(line) = finding.line {
                     let _ = write!(out, " (line {line})");
                 }
-                // Collapse embedded newlines so each finding stays on one Markdown bullet line.
+                // Flattening any embedded newlines here so a multi-line message
+                // from a custom rule or error would otherwise break Markdown bullet indentation.
                 let message = finding.message.replace(['\r', '\n'], " ");
                 let _ = writeln!(out, " {message}");
             }

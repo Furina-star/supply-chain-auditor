@@ -27,7 +27,6 @@ const QUARANTINE_FILE_NAME: &str = "quarantine.toml";
 /// Errors returned while reading or parsing config.toml, rules.toml, or quarantine.toml.
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    /// Filesystem failure while reading or writing a configuration or state file.
     #[error("Config/state I/O error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -300,6 +299,8 @@ pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
         .unwrap_or("state");
     let pid = std::process::id();
     let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    // Keep the temp file in the same parent dir so the final rename
+    // stays on the same filesystem (otherwise cross-device rename fails with EXDEV).
     let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
 
     let write_result = (|| -> io::Result<()> {
