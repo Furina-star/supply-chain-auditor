@@ -1004,8 +1004,52 @@ fn parse_failure_finding() -> Finding {
     }
 }
 
+/// True when `ch` is a Unicode BiDi control or zero-width spoofing character (Trojan Source).
+const fn is_trojan_source_char(ch: char) -> bool {
+    matches!(
+        ch,
+        // BiDi embeddings, overrides, isolates, and directional marks (CVE-2021-42574).
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            // Zero-width format chars used for invisible identifier/string spoofing.
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Scans raw shell source lines for hidden BiDi overrides and zero-width characters (R-SH02).
+fn check_trojan_source_chars(source: &str, findings: &mut Vec<Finding>) {
+    for (idx, line) in source.lines().enumerate() {
+        let Some(ch) = line.chars().enumerate().find_map(|(col, ch)| {
+            // Allow a standard UTF-8 BOM at byte 0, but flag any other U+FEFF.
+            if idx == 0 && col == 0 && ch == '\u{FEFF}' {
+                return None;
+            }
+            is_trojan_source_char(ch).then_some(ch)
+        }) else {
+            continue;
+        };
+
+        let line_no = idx.checked_add(1).and_then(|n| u32::try_from(n).ok());
+        findings.push(Finding {
+            rule_id: "R-SH02".to_string(),
+            severity: Severity::High,
+            analyzer: AnalyzerKind::TreeSitterBash,
+            line: line_no,
+            message: format!(
+                "Hidden Unicode BiDi/zero-width spoofing character (U+{:04X}) detected",
+                u32::from(ch)
+            ),
+        });
+    }
+}
+
 /// Runs shell security rules shared by PKGBUILD and .install files.
 fn scan_common_shell_rules(root: Node<'_>, source: &str, findings: &mut Vec<Finding>) {
+    check_trojan_source_chars(source, findings);
     walk_tree(root, |node| match node.kind() {
         "pipeline" => check_piped_execution(node, source, findings),
         "redirected_statement" => check_process_substitution_redirect(node, source, findings),
@@ -1619,5 +1663,26 @@ sha256sums=(
 "#;
         let findings = scan_pkgbuild(pkgbuild);
         assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+    }
+
+    #[test]
+    fn r_sh02_flags_trojan_source_bidi_and_zero_width_chars_in_pkgbuild_and_install() {
+        let pkgbuild = "\u{FEFF}pkgname=bidi-demo\n# safe \u{202E} comment\nbuild() {\n    echo \"hi\u{200B}dden\"\n}\n";
+        let findings = scan_pkgbuild(pkgbuild);
+
+        assert_eq!(findings.len(), 2, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-SH02"));
+        assert!(findings.iter().all(|f| f.severity == Severity::High));
+        assert_eq!(findings[0].line, Some(2));
+        assert!(findings[0].message.contains("U+202E"));
+        assert_eq!(findings[1].line, Some(4));
+        assert!(findings[1].message.contains("U+200B"));
+
+        let install_script = "post_install() {\n    # hook \u{2066}spoof\u{2069}\n    echo ok\n}\n";
+        let install_findings = scan_install_script(install_script);
+        assert_eq!(install_findings.len(), 1);
+        assert_eq!(install_findings[0].rule_id, "R-SH02");
+        assert_eq!(install_findings[0].line, Some(2));
+        assert!(install_findings[0].message.contains("U+2066"));
     }
 }

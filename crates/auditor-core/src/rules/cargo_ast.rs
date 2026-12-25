@@ -51,6 +51,22 @@ const BASE64_ENGINE_CONSTANTS: &[&str] = &[
     "BASE64_URL_SAFE_NO_PAD",
 ];
 
+/// True when `ch` is a Unicode BiDi control or zero-width spoofing character (Trojan Source).
+const fn is_trojan_source_char(ch: char) -> bool {
+    matches!(
+        ch,
+        // BiDi embeddings, overrides, isolates, and directional marks (CVE-2021-42574).
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            // Zero-width format chars used for invisible identifier/string spoofing.
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Kind of executable Rust source file inspected in Cargo mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CargoTargetKind {
@@ -380,6 +396,34 @@ impl RustAstVisitor {
                 line,
                 format!(
                     "Sensitive path reference ('{marker}') detected inside {}",
+                    self.target.label()
+                ),
+            );
+        }
+    }
+
+    /// Scans raw source lines for hidden BiDi overrides and zero-width characters (R-RS031).
+    fn check_trojan_source_chars(&mut self, source: &str) {
+        for (idx, line) in source.lines().enumerate() {
+            let Some(ch) = line.chars().enumerate().find_map(|(col, ch)| {
+                // Allow a standard UTF-8 BOM at byte 0, but flag any other U+FEFF.
+                if idx == 0 && col == 0 && ch == '\u{FEFF}' {
+                    return None;
+                }
+                is_trojan_source_char(ch).then_some(ch)
+            }) else {
+                continue;
+            };
+
+            let line_no = idx.checked_add(1).and_then(|n| u32::try_from(n).ok());
+            self.record(
+                "R-RS03",
+                Severity::High,
+                AnalyzerKind::SynAst,
+                line_no,
+                format!(
+                    "Hidden Unicode BiDi/zero-width spoofing character (U+{:04X}) detected inside {}",
+                    u32::from(ch),
                     self.target.label()
                 ),
             );
@@ -828,6 +872,9 @@ pub fn analyze_rust_source(
         );
     }
 
+    // Scan raw lines before AST parsing because `syn` strips comments where BiDi attacks hide.
+    visitor.check_trojan_source_chars(source);
+
     let Ok(ast) = syn::parse_file(source) else {
         // Unparseable source still warrants manual review rather than a silent clean result.
         visitor.record(
@@ -1163,5 +1210,20 @@ fn main() {
         assert_eq!(findings[0].line, Some(5));
         assert_eq!(findings[1].line, Some(6));
         assert_eq!(findings[2].line, Some(9));
+    }
+
+    #[test]
+    fn detects_trojan_source_bidi_and_zero_width_chars_as_r_rs03() {
+        let src = "\u{FEFF}fn main() {\n    // Access check \u{202E} } if admin {\n    let s = \"invis\u{200B}ible\";\n}\n";
+        let findings = analyze_rust_source(src, CargoTargetKind::BuildScript, false);
+
+        // Leading UTF-8 BOM at byte 0 is allowed; lines 2 and 3 must fire R-RS03.
+        assert_eq!(findings.len(), 2, "unexpected findings: {findings:?}");
+        assert!(findings.iter().all(|f| f.rule_id == "R-RS03"));
+        assert!(findings.iter().all(|f| f.severity == Severity::High));
+        assert_eq!(findings[0].line, Some(2));
+        assert!(findings[0].message.contains("U+202E"));
+        assert_eq!(findings[1].line, Some(3));
+        assert!(findings[1].message.contains("U+200B"));
     }
 }

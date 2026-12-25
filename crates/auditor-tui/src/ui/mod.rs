@@ -7,6 +7,7 @@ mod modal;
 mod tree_pane;
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -69,9 +70,26 @@ pub(super) fn badge_text_style(fg: Color, theme: &Theme) -> Style {
     }
 }
 
-/// Expands tabs to fixed tab stops and replaces other control chars to prevent cursor desync.
+/// True when `ch` is a Unicode BiDi control or zero-width spoofing character (Trojan Source).
+const fn is_trojan_source_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Expands tabs, replaces control chars, and renders BiDi/zero-width spoofing chars visibly.
 pub(super) fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
-    if !input.chars().any(char::is_control) {
+    if !input
+        .chars()
+        .any(|ch| ch.is_control() || is_trojan_source_char(ch))
+    {
         return Cow::Borrowed(input);
     }
 
@@ -84,6 +102,11 @@ pub(super) fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
                 out.push(' ');
             }
             col += spaces;
+        } else if is_trojan_source_char(ch) {
+            // Render invisible BiDi/zero-width format chars as explicit `[U+XXXX]` markers.
+            let before = out.len();
+            let _ = write!(out, "[U+{:04X}]", u32::from(ch));
+            col += out.len() - before;
         } else if ch.is_control() {
             out.push('\u{FFFD}');
             col += 1;
@@ -261,5 +284,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sanitize_terminal_text_renders_bidi_and_zero_width_chars_visibly() {
+        assert_eq!(
+            sanitize_terminal_text("let x = \"\u{202E}evil\u{2069}\";"),
+            "let x = \"[U+202E]evil[U+2069]\";"
+        );
+        assert_eq!(
+            sanitize_terminal_text("a\u{200B}b\u{FEFF}c"),
+            "a[U+200B]b[U+FEFF]c"
+        );
+        // `[U+202E]` is 8 columns wide (exact multiple of TAB_WIDTH=4), so `\t` adds 4 spaces.
+        assert_eq!(sanitize_terminal_text("\u{202E}\tx"), "[U+202E]    x");
     }
 }
