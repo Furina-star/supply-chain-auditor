@@ -13,12 +13,28 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Borders};
+use unicode_width::UnicodeWidthChar;
 
 use crate::app::{AppState, LayoutAreas};
 use crate::theme::Theme;
 
 // Number of columns per visual tab stop when expanding literal tabs for Ratatui.
 const TAB_WIDTH: usize = 4;
+
+// Pre-allocated 256-column padding buffers so normal redraws borrow static slices
+// instead of allocating `" ".repeat(...)` or `"-".repeat(...)` on every frame.
+const STATIC_SPACES: &str = concat!(
+    "                                                                ",
+    "                                                                ",
+    "                                                                ",
+    "                                                                ",
+);
+const STATIC_RULES: &str = concat!(
+    "────────────────────────────────────────────────────────────────",
+    "────────────────────────────────────────────────────────────────",
+    "────────────────────────────────────────────────────────────────",
+    "────────────────────────────────────────────────────────────────",
+);
 
 /// Renders the full 3-pane gatekeeper UI into the frame.
 pub fn render(frame: &mut Frame, app: &mut AppState, theme: &Theme) {
@@ -70,6 +86,28 @@ pub(super) fn badge_text_style(fg: Color, theme: &Theme) -> Style {
     }
 }
 
+/// Returns `n` ASCII spaces, borrowing a static slice for common terminal widths.
+pub(super) fn spaces(n: usize) -> Cow<'static, str> {
+    if let Some(slice) = STATIC_SPACES.get(..n) {
+        Cow::Borrowed(slice)
+    } else {
+        // Fallback for ultra-wide terminals (>256 cols) so we never clip or panic...
+        Cow::Owned(" ".repeat(n))
+    }
+}
+
+/// Returns `n` horizontal `-` glyphs, borrowing a static slice for common terminal widths.
+pub(super) fn horizontal_rule(n: usize) -> Cow<'static, str> {
+    // Worth noting is that `-` (U+2500) is 3 UTF-8 bytes, so multiplying by `len_utf8()`
+    // guarantees the byte slice always lands on a valid char boundary.
+    let byte_len = n.saturating_mul('─'.len_utf8());
+    if let Some(slice) = STATIC_RULES.get(..byte_len) {
+        Cow::Borrowed(slice)
+    } else {
+        Cow::Owned("─".repeat(n))
+    }
+}
+
 /// True when `ch` is a Unicode BiDi control or zero-width spoofing character (Trojan Source).
 const fn is_trojan_source_char(ch: char) -> bool {
     matches!(
@@ -112,7 +150,8 @@ pub(super) fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
             col += 1;
         } else {
             out.push(ch);
-            col += 1;
+            // Track actual display columns so tabs after 2-col CJK glyphs still line up.
+            col += UnicodeWidthChar::width(ch).unwrap_or(0);
         }
     }
 
@@ -298,5 +337,25 @@ mod tests {
         );
         // `[U+202E]` is 8 columns wide (exact multiple of TAB_WIDTH=4), so `\t` adds 4 spaces.
         assert_eq!(sanitize_terminal_text("\u{202E}\tx"), "[U+202E]    x");
+    }
+
+    #[test]
+    fn static_padding_helpers_borrow_within_limit_and_fall_back_above_256() {
+        assert!(matches!(spaces(0), Cow::Borrowed("")));
+        assert!(
+            matches!(spaces(42), Cow::Borrowed(s) if s.len() == 42 && s.bytes().all(|b| b == b' '))
+        );
+        assert!(matches!(spaces(256), Cow::Borrowed(s) if s.len() == 256));
+        assert!(matches!(spaces(300), Cow::Owned(ref s) if s.len() == 300));
+
+        assert!(matches!(horizontal_rule(0), Cow::Borrowed("")));
+        assert!(
+            matches!(horizontal_rule(50), Cow::Borrowed(s) if s.chars().count() == 50 && s.chars().all(|c| c == '─'))
+        );
+        assert!(matches!(horizontal_rule(256), Cow::Borrowed(s) if s.chars().count() == 256));
+        assert!(matches!(horizontal_rule(300), Cow::Owned(ref s) if s.chars().count() == 300));
+
+        // Tab expansion after a 2-column CJK glyph snaps cleanly to the next 4-col tab stop.
+        assert_eq!(sanitize_terminal_text("警\tx"), "警  x");
     }
 }

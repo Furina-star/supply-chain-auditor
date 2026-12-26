@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph};
 
 use crate::app::{ActivePane, AppState, TreeRow};
 use crate::theme::Theme;
-use crate::ui::sanitize_terminal_text;
+use crate::ui::{sanitize_terminal_text, spaces};
 
 /// Renders the left-hand flagged package or dependency tree.
 pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) {
@@ -282,7 +282,7 @@ fn padded_line<'a>(mut left: Vec<Span<'a>>, right: Span<'a>, width: usize) -> Li
     // drop to a single space gap instead of shoving the right badge off-screen.
     if width > left_w + right_w + 1 {
         let gap = width - left_w - right_w - 1;
-        left.push(Span::raw(" ".repeat(gap)));
+        left.push(Span::raw(spaces(gap)));
         left.push(right);
         left.push(Span::raw(" "));
     } else if width > left_w + 1 {

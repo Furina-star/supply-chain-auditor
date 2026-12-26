@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 use crate::app::{AppState, StatusKind};
 use crate::gatekeeper::has_unresolved_critical;
 use crate::theme::Theme;
-use crate::ui::{badge_text_style, sanitize_terminal_text};
+use crate::ui::{badge_text_style, sanitize_terminal_text, spaces};
 
 /// Renders the top status bar with counts, risk pill, and gatekeeper state.
 pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
@@ -34,6 +34,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         RiskBand::Clean => theme.clean,
     };
 
+    // Trim the patch digit (`0.1.0` -> `0.1`) to save horizontal room on 80-col terminals.
     let version_short = auditor_core::core_version()
         .rsplit_once('.')
         .map_or(auditor_core::core_version(), |(major_minor, _)| major_minor);
@@ -98,7 +99,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     if usize::from(inner.width) >= left_width + right_width {
         let padding = usize::from(inner.width) - left_width - right_width;
         if padding > 0 {
-            spans.push(Span::raw(" ".repeat(padding)));
+            spans.push(Span::raw(spaces(padding)));
         }
         spans.push(Span::styled(
             format!("{right_text} "),

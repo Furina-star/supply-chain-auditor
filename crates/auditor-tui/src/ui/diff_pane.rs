@@ -1,5 +1,7 @@
 //! Right pane rendering unified diff hunks with inline 3-row AST callout cards.
 
+use std::borrow::Cow;
+
 use auditor_core::model::{AuditMode, DiffLine, DiffLineKind, FileAudit, Finding, Severity};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -7,10 +9,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{ActivePane, AppState, DiffRow, DiffViewCache};
 use crate::theme::Theme;
-use crate::ui::{badge_text_style, sanitize_terminal_text};
+use crate::ui::{badge_text_style, horizontal_rule, sanitize_terminal_text, spaces};
 
 /// Right-border track rectangle inside the diff frame, leaving corners intact.
 pub(super) fn scrollbar_rect(pane_area: Rect, enabled: bool) -> Rect {
@@ -378,15 +381,17 @@ fn render_diff_line<'a>(
     line_num_width: usize,
     theme: &Theme,
 ) -> Line<'a> {
-    let line_num = line.new_line.or(line.old_line).map_or_else(
-        || " ".repeat(line_num_width),
-        |n| format!("{n:>line_num_width$}"),
+    // Keep blank gutters zero-alloc via `spaces(...)`; only format when a line number exists.
+    let line_num: Cow<'static, str> = line.new_line.or(line.old_line).map_or_else(
+        || spaces(line_num_width + 1),
+        |n| Cow::Owned(format!("{n:>line_num_width$} ")),
     );
 
+    // Pre-spaced static markers avoid allocating `format!("{marker} ")` for every visible line.
     let marker = match line.kind {
-        DiffLineKind::Added => '+',
-        DiffLineKind::Removed => '-',
-        DiffLineKind::Context => ' ',
+        DiffLineKind::Added => "+ ",
+        DiffLineKind::Removed => "- ",
+        DiffLineKind::Context => "  ",
     };
 
     let (gutter, gutter_color, num_color, code_fg) = match line_severity {
@@ -406,9 +411,9 @@ fn render_diff_line<'a>(
                 .fg(gutter_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("{line_num} "), Style::default().fg(num_color)),
+        Span::styled(line_num, Style::default().fg(num_color)),
         Span::styled(
-            format!("{marker} "),
+            marker,
             Style::default().fg(code_fg).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -443,13 +448,12 @@ fn render_callout_row<'a>(
     };
 
     match card_row {
-        0 => {
-            let horizontal = "─".repeat(box_inner);
-            Line::from(vec![
-                Span::raw(indent),
-                Span::styled(format!("╭{horizontal}╮"), border_style),
-            ])
-        }
+        0 => Line::from(vec![
+            Span::raw(indent),
+            Span::styled("╭", border_style),
+            Span::styled(horizontal_rule(box_inner), border_style),
+            Span::styled("╮", border_style),
+        ]),
         1 => {
             let (prefix_len, msg_style, prefix_span) = if is_selected {
                 (
@@ -469,53 +473,54 @@ fn render_callout_row<'a>(
                 sanitize_terminal_text(&finding.rule_id),
                 finding.severity.badge()
             );
-            let badge_len = Span::raw(badge_text.as_str()).width();
+            let badge_len = badge_text.width();
             let msg_budget = box_inner.saturating_sub(prefix_len + badge_len + 3);
             let clean_msg = sanitize_terminal_text(&finding.message);
             let msg = truncate_to_width(&clean_msg, msg_budget);
-            let msg_len = Span::raw(msg.as_str()).width();
+            let msg_len = msg.width();
             let used = prefix_len + badge_len + 2 + msg_len;
-            let right_pad = " ".repeat(box_inner.saturating_sub(used));
 
+            // Keep the trailing space padding in its own borrowed Span rather than
+            // allocating a combined `format!("  {msg}{right_pad}")` string.
             Line::from(vec![
                 Span::raw(indent),
                 Span::styled("│", border_style),
                 prefix_span,
                 Span::styled(badge_text, badge_text_style(accent, theme)),
-                Span::styled(format!("  {msg}{right_pad}"), msg_style),
+                Span::styled(format!("  {msg}"), msg_style),
+                Span::raw(spaces(box_inner.saturating_sub(used))),
                 Span::styled("│", border_style),
             ])
         }
-        _ => {
-            let horizontal = "─".repeat(box_inner);
-            Line::from(vec![
-                Span::raw(indent),
-                Span::styled(format!("╰{horizontal}╯"), border_style),
-            ])
-        }
+        _ => Line::from(vec![
+            Span::raw(indent),
+            Span::styled("╰", border_style),
+            Span::styled(horizontal_rule(box_inner), border_style),
+            Span::styled("╯", border_style),
+        ]),
     }
 }
 
-/// Truncates text to at most max_width display columns with an ellipsis.
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if Span::raw(text).width() <= max_width {
-        return text.to_string();
+/// Truncates text to at most `max_width` display columns with an ellipsis, borrowing when it fits.
+fn truncate_to_width(text: &str, max_width: usize) -> Cow<'_, str> {
+    if text.width() <= max_width {
+        return Cow::Borrowed(text);
     }
     if max_width == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     if max_width == 1 {
-        return "…".to_string();
+        return Cow::Borrowed("…");
     }
 
+    // Stop before adding a 2-col, should be careful with wide Unicode here.
+    // char that would push `used + 1` past `max_width`, so the callout border stays flush.
     let limit = max_width - 1;
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len().min(max_width * 4));
     let mut used = 0usize;
-    let mut buf = [0u8; 4];
 
     for ch in text.chars() {
-        let s: &str = ch.encode_utf8(&mut buf);
-        let w = Span::raw(s).width();
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
         if used + w > limit {
             break;
         }
@@ -523,7 +528,7 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
         used += w;
     }
     out.push('…');
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -1130,5 +1135,20 @@ mod tests {
         let buf2 = terminal.backend().buffer();
         let first_inner_row: String = (1..79u16).map(|x| buf2[(x, 1)].symbol()).collect();
         assert!(first_inner_row.contains("[R-RS02 CRITICAL]"));
+    }
+
+    #[test]
+    fn truncate_to_width_borrows_fitting_text_and_respects_wide_unicode_columns() {
+        assert!(matches!(
+            truncate_to_width("fits cleanly", 12),
+            Cow::Borrowed("fits cleanly")
+        ));
+        assert_eq!(truncate_to_width("abcdef", 4), "abc…");
+        // Each CJK glyph is 2 columns wide; budget 5 fits 2 glyphs (4 cols) + `…` (1 col) = 5.
+        assert_eq!(truncate_to_width("警告テスト", 5), "警告…");
+        // Budget 4 can't fit 2 glyphs + `…` (5 cols), so it stops at 1 glyph (2 cols) + `…` = 3.
+        assert_eq!(truncate_to_width("警告テスト", 4), "警…");
+        assert_eq!(truncate_to_width("警告テスト", 1), "…");
+        assert_eq!(truncate_to_width("警告テスト", 0), "");
     }
 }
