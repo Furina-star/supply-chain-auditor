@@ -13,6 +13,8 @@ use crate::ui::sanitize_terminal_text;
 
 /// Renders the left-hand flagged package or dependency tree.
 pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) {
+    // Keep cached rows and match count fresh even if a test edited `search_query` directly.
+    app.ensure_tree_cache();
     let focused = app.active_pane == ActivePane::Tree;
     let border_color = if focused { theme.accent } else { theme.border };
 
@@ -276,6 +278,8 @@ fn padded_line<'a>(mut left: Vec<Span<'a>>, right: Span<'a>, width: usize) -> Li
     let left_w: usize = left.iter().map(Span::width).sum();
     let right_w = right.width();
 
+    // On narrow panes if full right-aligned padding won't fit,
+    // drop to a single space gap instead of shoving the right badge off-screen.
     if width > left_w + right_w + 1 {
         let gap = width - left_w - right_w - 1;
         left.push(Span::raw(" ".repeat(gap)));

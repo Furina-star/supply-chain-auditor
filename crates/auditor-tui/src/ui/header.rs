@@ -1,6 +1,6 @@
 //! Top 3-row summary bar with severity counts, risk score, and gate status.
 
-use auditor_core::model::{AuditMode, RiskBand, Severity};
+use auditor_core::model::{AuditMode, RiskBand};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -27,7 +27,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         return;
     }
 
-    let (crit_count, warn_count, clean_count) = count_package_severities(app);
+    let (crit_count, warn_count, clean_count) = app.severity_counts();
     let risk_fg = match app.report.risk_band {
         RiskBand::High => theme.crit,
         RiskBand::Medium | RiskBand::Low => theme.warn,
@@ -114,25 +114,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
     );
 }
 
-/// Counts packages by highest severity (CRIT, WARN/HIGH, CLEAN).
-fn count_package_severities(app: &AppState) -> (usize, usize, usize) {
-    let mut crit = 0;
-    let mut warn = 0;
-    let mut clean = 0;
-
-    for pkg in &app.report.packages {
-        match pkg.max_severity() {
-            Some(Severity::Critical) => crit += 1,
-            Some(Severity::High | Severity::Warn) => warn += 1,
-            Some(Severity::Info) | None => clean += 1,
-        }
-    }
-
-    (crit, warn, clean)
-}
-
 /// Right-aligned status text and color for the header bar.
 fn gate_status<'a>(app: &'a AppState, theme: &Theme) -> (&'a str, ratatui::style::Color) {
+    // Transient banners (save errors, approvals, warnings) intentionally override
+    // the steady-state BLOCKED/READY indicator until the next navigation key clears them.
     if let Some(msg) = app.status_message.as_deref() {
         let color = match app.status_kind {
             StatusKind::Error => theme.crit,

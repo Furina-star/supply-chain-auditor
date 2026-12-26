@@ -280,6 +280,92 @@ pub enum TreeRow {
     File { pkg_idx: usize, file_idx: usize },
 }
 
+/// Precomputed visible tree rows, filter match count, and header severity counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeViewCache {
+    pub visible_rows: Vec<TreeRow>,
+    pub matching_packages: usize,
+    pub severity_counts: (usize, usize, usize),
+    // Note to myself, storing lightweight snapshots of query + expanded lets
+    // `ensure_tree_cache()` catch direct field edits in tests without hurting hot paths...
+    cached_query: String,
+    cached_expanded: Vec<bool>,
+    dirty: bool,
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
+}
+
+impl Default for TreeViewCache {
+    fn default() -> Self {
+        Self {
+            visible_rows: Vec::new(),
+            matching_packages: 0,
+            severity_counts: (0, 0, 0),
+            cached_query: String::new(),
+            cached_expanded: Vec::new(),
+            dirty: true,
+            #[cfg(test)]
+            rebuilds: 0,
+        }
+    }
+}
+
+impl TreeViewCache {
+    /// True when marked dirty or when `search_query`/`expanded` diverged from the last build.
+    fn is_stale(&self, search_query: &str, expanded: &[bool]) -> bool {
+        self.dirty
+            || self.cached_query != search_query
+            || self.cached_expanded.as_slice() != expanded
+    }
+    /// Recomputes visible rows, matching package count, and `(crit, warn, clean)` totals in one pass.
+    fn rebuild(&mut self, report: &AuditReport, search_query: &str, expanded: &[bool]) {
+        self.visible_rows.clear();
+        self.matching_packages = 0;
+        self.cached_query.clear();
+        self.cached_query.push_str(search_query);
+        self.cached_expanded.clear();
+        self.cached_expanded.extend_from_slice(expanded);
+        self.dirty = false;
+
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+
+        let needle = search_query.trim();
+        let needle_lower = (!needle.is_empty()).then(|| needle.to_lowercase());
+
+        let mut crit = 0usize;
+        let mut warn = 0usize;
+        let mut clean = 0usize;
+
+        for (pkg_idx, pkg) in report.packages.iter().enumerate() {
+            // Tally header severities before applying the search filter so top-bar
+            // badges always reflect the full audit report, not just filtered rows.
+            match pkg.max_severity() {
+                Some(Severity::Critical) => crit += 1,
+                Some(Severity::High | Severity::Warn) => warn += 1,
+                Some(Severity::Info) | None => clean += 1,
+            }
+
+            if let Some(query) = needle_lower.as_deref()
+                && !package_matches_query(pkg, query)
+            {
+                continue;
+            }
+
+            self.matching_packages += 1;
+            self.visible_rows.push(TreeRow::Package { pkg_idx });
+            if expanded.get(pkg_idx).copied().unwrap_or(false) {
+                for file_idx in 0..pkg.files.len() {
+                    self.visible_rows.push(TreeRow::File { pkg_idx, file_idx });
+                }
+            }
+        }
+        self.severity_counts = (crit, warn, clean);
+    }
+}
+
 /// Semantic severity driving the color of the transient header status banner.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
@@ -307,6 +393,7 @@ pub struct AppState {
     pub selected_row: usize,
     // Persistent Ratatui list state so scroll offset survives redraws.
     pub tree_state: ListState,
+    pub tree_cache: TreeViewCache,
     pub diff_cache: DiffViewCache,
     pub selected_finding: Option<usize>,
     // Cached pane geometry from the last frame for mouse routing.
@@ -345,6 +432,7 @@ impl AppState {
             expanded,
             selected_row,
             tree_state,
+            tree_cache: TreeViewCache::default(),
             diff_cache: DiffViewCache::default(),
             selected_finding: None,
             layout: LayoutAreas::default(),
@@ -363,6 +451,7 @@ impl AppState {
             active_modal: None,
             should_quit: false,
         };
+        state.invalidate_tree_cache();
         state.ensure_diff_cache();
         state
     }
@@ -439,6 +528,7 @@ impl AppState {
         self.active_modal = None;
         self.scanning = false;
         self.scan_status = None;
+        self.invalidate_tree_cache();
         self.diff_cache.invalidate();
         self.ensure_diff_cache();
 
@@ -462,8 +552,34 @@ impl AppState {
         !self.search_query.trim().is_empty()
     }
 
-    /// Returns the number of packages matching the current search filter.
+    /// Invalidates and rebuilds cached tree rows, filter matches, and header severity counts.
+    pub fn invalidate_tree_cache(&mut self) {
+        self.tree_cache.dirty = true;
+        self.tree_cache
+            .rebuild(&self.report, &self.search_query, &self.expanded);
+    }
+
+    /// Rebuilds the tree cache only if stale or if `search_query`/`expanded` changed directly.
+    pub fn ensure_tree_cache(&mut self) {
+        if self.tree_cache.is_stale(&self.search_query, &self.expanded) {
+            self.tree_cache
+                .rebuild(&self.report, &self.search_query, &self.expanded);
+        }
+    }
+
+    /// Cached `(crit, warn, clean)` package counts across the full audit report.
+    pub const fn severity_counts(&self) -> (usize, usize, usize) {
+        self.tree_cache.severity_counts
+    }
+
+    /// Returns the cached number of packages matching the current search filter.
     pub fn matching_package_count(&self) -> usize {
+        if !self.tree_cache.dirty && self.tree_cache.cached_query == self.search_query {
+            return self.tree_cache.matching_packages;
+        }
+        // Failed test before... fallback for `&self` callers (like standalone `footer::render` tests)
+        // that mutate `search_query` directly without calling `ensure_tree_cache()` first.
+        // normal TUI frames always hit the O(1) branch above.
         let needle = self.search_query.trim();
         if needle.is_empty() {
             return self.report.packages.len();
@@ -476,27 +592,9 @@ impl AppState {
             .count()
     }
 
-    /// Builds the ordered list of currently visible package and child file rows.
-    pub fn visible_rows(&self) -> Vec<TreeRow> {
-        let needle = self.search_query.trim();
-        let needle_lower = (!needle.is_empty()).then(|| needle.to_lowercase());
-        let mut rows = Vec::with_capacity(self.report.packages.len() * 2);
-
-        for (pkg_idx, pkg) in self.report.packages.iter().enumerate() {
-            if let Some(query) = needle_lower.as_deref()
-                && !package_matches_query(pkg, query)
-            {
-                continue;
-            }
-            rows.push(TreeRow::Package { pkg_idx });
-            if self.expanded.get(pkg_idx).copied().unwrap_or(false) {
-                for file_idx in 0..pkg.files.len() {
-                    rows.push(TreeRow::File { pkg_idx, file_idx });
-                }
-            }
-        }
-
-        rows
+    /// Returns the cached ordered slice of currently visible package and child file rows.
+    pub fn visible_rows(&self) -> &[TreeRow] {
+        &self.tree_cache.visible_rows
     }
 
     /// Index of the selected package (directly or via one of its files).
@@ -533,6 +631,7 @@ impl AppState {
 
     /// Keeps `diff_cache` synchronized with the currently selected file.
     pub fn ensure_diff_cache(&mut self) {
+        self.ensure_tree_cache();
         let target = self.active_file_indices();
         self.diff_cache.ensure_for(&self.report, target);
     }
@@ -732,6 +831,7 @@ impl AppState {
 
     /// Clamps tree selection and resets the diff view if the active file changed after filtering.
     fn sync_selection_after_filter(&mut self, prev_file: Option<(usize, usize)>) {
+        self.invalidate_tree_cache();
         let row_count = self.visible_rows().len();
         if row_count == 0 {
             self.selected_row = 0;
@@ -1131,8 +1231,7 @@ impl AppState {
     pub fn toggle_expand(&mut self) {
         self.clear_status();
         let prev_file = self.active_file_indices();
-        let rows = self.visible_rows();
-        let Some(row) = rows.get(self.selected_row).copied() else {
+        let Some(row) = self.visible_rows().get(self.selected_row).copied() else {
             return;
         };
 
@@ -1140,11 +1239,13 @@ impl AppState {
             TreeRow::Package { pkg_idx } => {
                 if !self.report.packages[pkg_idx].files.is_empty() {
                     self.expanded[pkg_idx] = !self.expanded[pkg_idx];
+                    self.invalidate_tree_cache();
                 }
             }
             TreeRow::File { pkg_idx, .. } => {
                 // Collapsing from a child file returns the cursor cleanly to its parent row.
                 self.expanded[pkg_idx] = false;
+                self.invalidate_tree_cache();
                 if let Some(parent_row) = self
                     .visible_rows()
                     .iter()
@@ -2674,5 +2775,70 @@ mod tests {
             ),
             bottom
         );
+    }
+
+    #[test]
+    fn tree_view_cache_rebuilds_only_on_report_filter_or_expand_changes() {
+        let mut state = cargo_state();
+
+        assert_eq!(state.tree_cache.rebuilds, 1);
+        assert_eq!(state.severity_counts(), (1, 1, 3));
+        assert_eq!(state.matching_package_count(), 5);
+        assert_eq!(state.visible_rows().len(), 7);
+
+        // Navigation, pane switches, diff scrolling, and repeated reads must not rebuild.
+        state.move_down();
+        state.move_up();
+        state.toggle_pane();
+        state.move_down();
+        state.jump_finding(true);
+        state.ensure_tree_cache();
+        let _ = (
+            state.visible_rows().len(),
+            state.matching_package_count(),
+            state.severity_counts(),
+        );
+        assert_eq!(state.tree_cache.rebuilds, 1);
+
+        // Collapse and re-expand each trigger one rebuild while keeping full severity counts.
+        state.toggle_pane();
+        state.handle_key(key(KeyCode::Enter));
+        assert_eq!(state.tree_cache.rebuilds, 2);
+        assert_eq!(state.visible_rows().len(), 5);
+        assert_eq!(state.severity_counts(), (1, 1, 3));
+
+        state.handle_key(key(KeyCode::Char(' ')));
+        assert_eq!(state.tree_cache.rebuilds, 3);
+        assert_eq!(state.visible_rows().len(), 7);
+
+        // Search typing rebuilds per edit; header severity counts stay anchored to full report.
+        state.handle_key(key(KeyCode::Char('/')));
+        assert_eq!(state.tree_cache.rebuilds, 3);
+        for ch in "macro".chars() {
+            state.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.tree_cache.rebuilds, 8);
+        assert_eq!(state.matching_package_count(), 1);
+        assert_eq!(state.severity_counts(), (1, 1, 3));
+
+        state.handle_key(key(KeyCode::Esc));
+        assert_eq!(state.tree_cache.rebuilds, 9);
+        assert_eq!(state.matching_package_count(), 5);
+
+        // Replacing the report refreshes visible rows, match count, and severity counts together.
+        let empty = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        state.apply_report(empty);
+        assert_eq!(state.tree_cache.rebuilds, 10);
+        assert_eq!(state.severity_counts(), (0, 0, 0));
+        assert_eq!(state.matching_package_count(), 0);
+        assert!(state.visible_rows().is_empty());
     }
 }
