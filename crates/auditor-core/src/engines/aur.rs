@@ -357,6 +357,107 @@ pub async fn fetch_aur_package_files(
     })
 }
 
+/// Groups resolved AUR package metadata by shared `package_base` repo name.
+fn group_infos_by_package_base<'a>(
+    targets: &[AurTarget],
+    info_by_name: &'a BTreeMap<String, AurPackageInfo>,
+) -> BTreeMap<&'a str, Vec<&'a AurPackageInfo>> {
+    let mut groups: BTreeMap<&'a str, Vec<&'a AurPackageInfo>> = BTreeMap::new();
+    for target in targets {
+        if let Some(info) = info_by_name.get(&target.name) {
+            groups
+                .entry(info.package_base.as_str())
+                .or_default()
+                .push(info)
+        }
+    }
+    groups
+}
+
+/// Fetches PKGBUILD once for a `package_base` and deduplicates any shared `.install` scripts.
+async fn fetch_package_base_files_with<F, Fut>(
+    package_base: &str,
+    members: &[&AurPackageInfo],
+    mut fetch_file: F,
+) -> Result<BTreeMap<String, AurFetchedFiles>, AurError>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<String, AurError>>,
+{
+    if members.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let pkgbuild = fetch_file(package_base.to_string(), "PKGBUILD".to_string()).await?;
+
+    // Split packages always share one PKGBUILD, though individual `package_<name>()`
+    // functions can still point at different `.install` scripts... caching by filename
+    // deduplicates shared hooks (and 404 misses) without mixing up per-package overrides.
+    let mut install_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut pending: Vec<(String, Option<AurInstallScript>)> = Vec::with_capacity(members.len());
+
+    for info in members {
+        let install_script = if let Some(filename) =
+            extract_install_script_name(&pkgbuild, &info.name, package_base)
+        {
+            let cached_content = if let Some(existing) = install_cache.get(&filename) {
+                existing.clone()
+            } else {
+                let fetched = match fetch_file(package_base.to_string(), filename.clone()).await {
+                    Ok(content) => Some(content),
+                    // Some PKGBUILDs generate their install script during build rather than committing it.
+                    Err(AurError::HttpStatus { status: 404, .. }) => None,
+                    Err(err) => return Err(err),
+                };
+                install_cache.insert(filename.clone(), fetched.clone());
+                fetched
+            };
+
+            cached_content.map(|content| AurInstallScript { filename, content })
+        } else {
+            None
+        };
+
+        pending.push((info.name.clone(), install_script));
+    }
+
+    let mut results = BTreeMap::new();
+    // Move `pkgbuild` into the last (or only) member so single-package bases skip cloning it.
+    let last = pending.pop();
+    for (name, install_script) in pending {
+        results.insert(
+            name,
+            AurFetchedFiles {
+                pkgbuild: pkgbuild.clone(),
+                install_script,
+            },
+        );
+    }
+    if let Some((name, install_script)) = last {
+        results.insert(
+            name,
+            AurFetchedFiles {
+                pkgbuild,
+                install_script,
+            },
+        );
+    }
+
+    Ok(results)
+}
+
+/// Fetches PKGBUILD and optional `.install` scripts once for all packages sharing `package_base`.
+async fn fetch_package_base_files(
+    client: &Client,
+    package_base: &str,
+    members: &[&AurPackageInfo],
+) -> Result<BTreeMap<String, AurFetchedFiles>, AurError> {
+    fetch_package_base_files_with(package_base, members, |base, filename| async move {
+        fetch_cgit_file(client, &base, &filename).await
+    })
+    .await
+}
+
 /// Resolves the default XDG data path for cached AUR revisions.
 pub fn default_aur_cache_dir() -> Option<PathBuf> {
     crate::config::default_data_dir().map(|dir| dir.join(AUR_CACHE_SUBDIR))
@@ -1027,7 +1128,22 @@ pub async fn audit_aur_with_snapshots(
     let dep_infos = fetch_aur_package_info(&client, &dep_candidates).await?;
     let known_aur_deps: BTreeSet<&str> = dep_infos.iter().map(|dep| dep.name.as_str()).collect();
 
+    let grouped_infos = group_infos_by_package_base(&targets, &info_by_name);
+    let mut fetched_by_name: BTreeMap<String, AurFetchedFiles> = BTreeMap::new();
+    for (package_base, members) in &grouped_infos {
+        let base_files = fetch_package_base_files(&client, package_base, members).await?;
+        fetched_by_name.extend(base_files);
+    }
+
     let cache_root = options.cache_dir.clone().or_else(default_aur_cache_dir);
+    // Read each cached `package_base` once too so split packages don't hit disk repeatedly.
+    let mut cached_by_base: BTreeMap<&str, Option<CachedAurRevision>> = BTreeMap::new();
+    if let Some(root) = cache_root.as_deref() {
+        for package_base in grouped_infos.keys() {
+            cached_by_base.insert(*package_base, load_cached_revision(root, package_base)?);
+        }
+    }
+
     let mut packages = Vec::with_capacity(targets.len());
     let mut snapshots = Vec::with_capacity(targets.len());
 
@@ -1049,16 +1165,17 @@ pub async fn audit_aur_with_snapshots(
             continue;
         };
 
-        let cached = match cache_root.as_deref() {
-            Some(root) => load_cached_revision(root, &info.package_base)?,
-            None => None,
+        let Some(fetched) = fetched_by_name.remove(&info.name) else {
+            continue;
         };
-        let fetched = fetch_aur_package_files(&client, info).await?;
+        let cached = cached_by_base
+            .get(info.package_base.as_str())
+            .and_then(Option::as_ref);
 
         packages.push(audit_aur_package_with_deps(
             target,
             info,
-            cached.as_ref(),
+            cached,
             &fetched,
             &custom_rules,
             &audited_names,
@@ -1990,5 +2107,204 @@ checkdepends=('sketchy-helper-aur' 'aur-test-runner')
             .expect_err("exceeding cap by 1 byte must fail");
         assert!(matches!(err, AurError::ResponseTooLarge { limit: 16, .. }));
         assert_eq!(buf.len(), limit);
+    }
+
+    #[test]
+    fn group_infos_by_package_base_merges_split_packages_and_skips_missing_entries() {
+        let targets = vec![
+            AurTarget {
+                name: "suite-core".to_string(),
+                installed_version: Some("1.0.0-1".to_string()),
+            },
+            AurTarget {
+                name: "local-only".to_string(),
+                installed_version: Some("0.1.0-1".to_string()),
+            },
+            AurTarget {
+                name: "suite-daemon".to_string(),
+                installed_version: Some("1.0.0-1".to_string()),
+            },
+            AurTarget {
+                name: "solo-pkg".to_string(),
+                installed_version: None,
+            },
+        ];
+
+        let mut info_by_name = BTreeMap::new();
+        for (name, base) in [
+            ("suite-core", "suite"),
+            ("suite-daemon", "suite"),
+            ("solo-pkg", "solo-pkg"),
+        ] {
+            info_by_name.insert(
+                name.to_string(),
+                AurPackageInfo {
+                    name: name.to_string(),
+                    package_base: base.to_string(),
+                    version: "1.0.0-1".to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let grouped = group_infos_by_package_base(&targets, &info_by_name);
+        assert_eq!(grouped.len(), 2);
+        let suite_names: Vec<&str> = grouped["suite"].iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(suite_names, vec!["suite-core", "suite-daemon"]);
+        assert_eq!(grouped["solo-pkg"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_package_base_files_deduplicates_pkgbuild_and_install_fetches() {
+        use std::sync::Mutex;
+
+        let shared_pkgbuild =
+            "pkgbase=suite\npkgname=(suite-core suite-daemon)\ninstall=suite.install\n";
+        let shared_members = [
+            AurPackageInfo {
+                name: "suite-core".to_string(),
+                package_base: "suite".to_string(),
+                version: "1.0.0-1".to_string(),
+                ..Default::default()
+            },
+            AurPackageInfo {
+                name: "suite-daemon".to_string(),
+                package_base: "suite".to_string(),
+                version: "1.0.0-1".to_string(),
+                ..Default::default()
+            },
+        ];
+        let shared_refs: Vec<&AurPackageInfo> = shared_members.iter().collect();
+
+        let calls = Mutex::new(Vec::new());
+        let calls_ref = &calls;
+        let fetched =
+            fetch_package_base_files_with("suite", &shared_refs, |base, filename| async move {
+                calls_ref.lock().unwrap().push((base, filename.clone()));
+                match filename.as_str() {
+                    "PKGBUILD" => Ok(shared_pkgbuild.to_string()),
+                    "suite.install" => Ok("post_install() { echo ok; }\n".to_string()),
+                    other => Err(AurError::HttpStatus {
+                        url: format!("https://aur.archlinux.org/{other}"),
+                        status: 404,
+                    }),
+                }
+            })
+            .await
+            .expect("shared split fetch should succeed");
+
+        // Both split packages share PKGBUILD + suite.install -> 2 fetches total instead of 4.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("suite".to_string(), "PKGBUILD".to_string()),
+                ("suite".to_string(), "suite.install".to_string()),
+            ]
+        );
+        assert_eq!(fetched.len(), 2);
+        assert_eq!(
+            fetched["suite-core"]
+                .install_script
+                .as_ref()
+                .map(|s| s.filename.as_str()),
+            Some("suite.install")
+        );
+        assert_eq!(
+            fetched["suite-daemon"]
+                .install_script
+                .as_ref()
+                .map(|s| s.filename.as_str()),
+            Some("suite.install")
+        );
+
+        // Split packages with distinct package_<name>() install overrides still get their own script,
+        // while PKGBUILD and a 404 generated install script are each fetched only once.
+        let split_pkgbuild = r#"
+pkgbase=suite
+pkgname=(suite-core suite-daemon suite-docs suite-man)
+install=missing.install
+
+package_suite-core() {
+    install=core.install
+}
+
+package_suite-daemon() {
+    install="${pkgname}.install"
+}
+"#;
+        let split_members = [
+            AurPackageInfo {
+                name: "suite-core".to_string(),
+                package_base: "suite".to_string(),
+                version: "1.0.0-1".to_string(),
+                ..Default::default()
+            },
+            AurPackageInfo {
+                name: "suite-daemon".to_string(),
+                package_base: "suite".to_string(),
+                version: "1.0.0-1".to_string(),
+                ..Default::default()
+            },
+            AurPackageInfo {
+                name: "suite-docs".to_string(),
+                package_base: "suite".to_string(),
+                version: "1.0.0-1".to_string(),
+                ..Default::default()
+            },
+            AurPackageInfo {
+                name: "suite-man".to_string(),
+                package_base: "suite".to_string(),
+                version: "1.0.0-1".to_string(),
+                ..Default::default()
+            },
+        ];
+        let split_refs: Vec<&AurPackageInfo> = split_members.iter().collect();
+
+        let split_calls = Mutex::new(Vec::new());
+        let split_calls_ref = &split_calls;
+        let split_fetched =
+            fetch_package_base_files_with("suite", &split_refs, |base, filename| async move {
+                split_calls_ref
+                    .lock()
+                    .unwrap()
+                    .push((base, filename.clone()));
+                match filename.as_str() {
+                    "PKGBUILD" => Ok(split_pkgbuild.to_string()),
+                    "core.install" => Ok("post_install() { echo core; }\n".to_string()),
+                    "suite-daemon.install" => Ok("post_install() { echo daemon; }\n".to_string()),
+                    other => Err(AurError::HttpStatus {
+                        url: format!("https://aur.archlinux.org/{other}"),
+                        status: 404,
+                    }),
+                }
+            })
+            .await
+            .expect("split fetch with overrides should succeed");
+
+        assert_eq!(
+            *split_calls.lock().unwrap(),
+            vec![
+                ("suite".to_string(), "PKGBUILD".to_string()),
+                ("suite".to_string(), "core.install".to_string()),
+                ("suite".to_string(), "suite-daemon.install".to_string()),
+                ("suite".to_string(), "missing.install".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_fetched["suite-core"]
+                .install_script
+                .as_ref()
+                .map(|s| s.filename.as_str()),
+            Some("core.install")
+        );
+        assert_eq!(
+            split_fetched["suite-daemon"]
+                .install_script
+                .as_ref()
+                .map(|s| s.filename.as_str()),
+            Some("suite-daemon.install")
+        );
+        assert_eq!(split_fetched["suite-docs"].install_script, None);
+        assert_eq!(split_fetched["suite-man"].install_script, None);
     }
 }
