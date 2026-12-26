@@ -47,6 +47,229 @@ pub struct FindingMarker {
     pub finding_idx: usize,
 }
 
+/// Single flattened visual row inside the cached diff pane view.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRow {
+    HunkSeparator,
+    HunkHeader {
+        hunk_idx: usize,
+    },
+    CodeLine {
+        hunk_idx: usize,
+        line_idx: usize,
+        max_severity: Option<Severity>,
+    },
+    Callout {
+        file_finding_idx: usize,
+        marker_idx: usize,
+        // 0 = top border, 1 = message row, 2 = bottom order.
+        card_row: u8,
+    },
+}
+
+/// Anchored finding marker using a `usize` row offset so huge files don't cap at `u16::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedFindingMarker {
+    pub row: usize,
+    pub severity: Severity,
+    pub finding_idx: usize,
+}
+
+/// Precomputed row layout and scroll state for the currently selected diff file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffViewCache {
+    active_file: Option<(usize, usize)>,
+    // Worth noting is that keeping an explicit `dirty` flag, handles `apply_report`
+    // replacing the report when both old and new happen to select `(0,0)`.
+    dirty: bool,
+    pub rows: Vec<DiffRow>,
+    pub markers: Vec<CachedFindingMarker>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub line_num_width: usize,
+    pub scroll: usize,
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
+}
+
+impl Default for DiffViewCache {
+    fn default() -> Self {
+        Self {
+            active_file: None,
+            dirty: true,
+            rows: Vec::new(),
+            markers: Vec::new(),
+            line_num_width: 3,
+            scroll: 0,
+            #[cfg(test)]
+            rebuilds: 0,
+        }
+    }
+}
+
+impl DiffViewCache {
+    /// Marks the cache stale so the next ensure pass rebuilds even if file indices match.
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Rebuilds the flat row index only if the active file changed or the cache was invalidated.
+    pub fn ensure_for(&mut self, report: &AuditReport, target: Option<(usize, usize)>) {
+        if !self.dirty && self.active_file == target {
+            return;
+        }
+        self.rebuild(report, target);
+    }
+
+    /// Flattens unks, code lines, and inline callout card for `target` in one pass.
+    fn rebuild(&mut self, report: &AuditReport, target: Option<(usize, usize)>) {
+        self.active_file = target;
+        self.dirty = false;
+        self.rows.clear();
+        self.markers.clear();
+        self.scroll = 0;
+
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+
+        let Some((pkg_idx, file_idx)) = target else {
+            self.line_num_width = 3;
+            return;
+        };
+        let Some(file) = report
+            .packages
+            .get(pkg_idx)
+            .and_then(|pkg| pkg.files.get(file_idx))
+        else {
+            self.line_num_width = 3;
+            return;
+        };
+
+        let mut max_line_no: u32 = 0;
+        let mut marker_idx: usize = 0;
+        let callout_rows = u8::try_from(CALLOUT_ROWS).unwrap_or(3);
+
+        for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
+            if hunk_idx > 0 {
+                self.rows.push(DiffRow::HunkSeparator);
+            }
+            self.rows.push(DiffRow::HunkHeader { hunk_idx });
+
+            for (line_idx, line) in hunk.lines.iter().enumerate() {
+                if let Some(n) = line.old_line {
+                    max_line_no = max_line_no.max(n);
+                }
+                if let Some(n) = line.new_line {
+                    max_line_no = max_line_no.max(n);
+                }
+
+                // Push the code row first, then patch its `max_severity` once we scan
+                // findings for this line so we don't allocate a scratch Vec per line.
+                let code_row = self.rows.len();
+                let mut max_severity: Option<Severity> = None;
+                self.rows.push(DiffRow::CodeLine {
+                    hunk_idx,
+                    line_idx,
+                    max_severity: None,
+                });
+
+                if let Some(new_line) = line.new_line {
+                    for (file_finding_idx, finding) in file.findings.iter().enumerate() {
+                        if finding.line != Some(new_line) {
+                            continue;
+                        }
+                        max_severity = Some(match max_severity {
+                            Some(prev) => prev.max(finding.severity),
+                            None => finding.severity,
+                        });
+                        self.markers.push(CachedFindingMarker {
+                            row: code_row,
+                            severity: finding.severity,
+                            finding_idx: marker_idx,
+                        });
+                        for card_row in 0..callout_rows {
+                            self.rows.push(DiffRow::Callout {
+                                file_finding_idx,
+                                marker_idx,
+                                card_row,
+                            });
+                        }
+                        marker_idx += 1;
+                    }
+                }
+
+                if let Some(sev) = max_severity
+                    && let DiffRow::CodeLine {
+                        max_severity: slot, ..
+                    } = &mut self.rows[code_row]
+                {
+                    *slot = Some(sev);
+                }
+            }
+        }
+
+        // Minimum 3 digits keeps short files from looking cramped in the gutter.
+        self.line_num_width = digit_count(max_line_no).max(3);
+    }
+
+    /// Total number of flattened visual rows for the cached file.
+    pub fn total_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Largest valid vertical scroll offset for a viewport of `viewport_height` rows.
+    pub fn max_scroll(&self, viewport_height: u16) -> usize {
+        let total = self.rows.len();
+        if viewport_height > 0 {
+            total.saturating_sub(usize::from(viewport_height))
+        } else {
+            total.saturating_sub(1)
+        }
+    }
+
+    /// Projects a `usize` diff row onto a scrollbar track row without overflowing.
+    pub fn scrollbar_row_for_diff_row(&self, diff_row: usize, track_height: u16) -> u16 {
+        if track_height == 0 {
+            return 0;
+        }
+        // Cautious with u128 here so huge row counts * track_height can`t wrap on 32-bit targets.
+        let total = (self.rows.len().max(1)) as u128;
+        let y = ((diff_row as u128) * u128::from(track_height)) / total;
+        let clamped = y.min(u128::from(track_height - 1));
+        u16::try_from(clamped).unwrap_or(track_height - 1)
+    }
+
+    /// Maps a scrollbar track row back to a clamped `usize` diff scroll offset.
+    pub fn scroll_for_scrollbar_y(
+        &self,
+        track_y: u16,
+        track_height: u16,
+        viewport_height: u16,
+    ) -> usize {
+        let max_scroll = self.max_scroll(viewport_height);
+        if max_scroll == 0 || track_height <= 1 || track_y == 0 {
+            return 0;
+        }
+        if track_y >= track_height - 1 {
+            return max_scroll;
+        }
+        let numerator = u128::from(track_y) * (max_scroll as u128);
+        let denaminator = u128::from(track_height - 1);
+        let offset = (numerator / denaminator).min(max_scroll as u128);
+        usize::try_from(offset).unwrap_or(max_scroll)
+    }
+}
+
+/// Decimal digit count of a line number (returns 1 for 0).
+const fn digit_count(n: u32) -> usize {
+    match n.checked_ilog10() {
+        Some(exp) => (exp as usize) + 1,
+        None => 1,
+    }
+}
+
 /// Direction of the most recent tree wheel scroll tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollDir {
@@ -96,6 +319,7 @@ pub struct AppState {
     // Persistent Ratatui list state so scroll offset survives redraws.
     pub tree_state: ListState,
     pub diff_scroll: u16,
+    pub diff_cache: DiffViewCache,
     pub selected_finding: Option<usize>,
     // Cached pane geometry from the last frame for mouse routing.
     pub layout: LayoutAreas,
@@ -127,13 +351,14 @@ impl AppState {
         let mut tree_state = ListState::default();
         tree_state.select(Some(selected_row));
 
-        Self {
+        let mut state = Self {
             report,
             active_pane: ActivePane::Tree,
             expanded,
             selected_row,
             tree_state,
             diff_scroll: 0,
+            diff_cache: DiffViewCache::default(),
             selected_finding: None,
             layout: LayoutAreas::default(),
             hovered_pane: None,
@@ -150,7 +375,9 @@ impl AppState {
             search_query: String::new(),
             active_modal: None,
             should_quit: false,
-        }
+        };
+        state.ensure_diff_cache();
+        state
     }
 
     /// Attaches a loaded quarantine list and optional path, syncing existing decisions.
@@ -226,6 +453,8 @@ impl AppState {
         self.active_modal = None;
         self.scanning = false;
         self.scan_status = None;
+        self.diff_cache.invalidate();
+        self.ensure_diff_cache();
 
         let quarantined_count = self.sync_quarantined_decisions();
         let unit = match self.report.mode {
@@ -314,6 +543,29 @@ impl AppState {
     pub fn active_file(&self) -> Option<&FileAudit> {
         let (pkg_idx, file_idx) = self.active_file_indices()?;
         self.report.packages.get(pkg_idx)?.files.get(file_idx)
+    }
+
+    /// Keeps `diff_cache` synchronized with the currently selected file.
+    pub fn ensure_diff_cache(&mut self) {
+        let target = self.active_file_indices();
+        let before_file = self.diff_cache.active_file;
+        let was_dirty = self.diff_cache.dirty;
+        self.diff_cache.ensure_for(&self.report, target);
+        if was_dirty || before_file != target {
+            self.diff_scroll = 0;
+        }
+    }
+
+    /// Current vertical diff scroll offset in `usize` rows.
+    pub const fn diff_scroll_offset(&self) -> usize {
+        self.diff_cache.scroll
+    }
+
+    /// Sets the `usize` diff scroll offset and keeps the legacy `u16` mirror in sync.
+    pub fn set_diff_scroll(&mut self, offset: usize) {
+        self.diff_cache.scroll = offset;
+        // Mirror into `diff_scroll` so `diff_pane.rs` keeps compiing until it virtualizes.
+        self.diff_scroll = u16::try_from(offset).unwrap_or(u16::MAX);
     }
 
     /// Handles one key press or repeat event and updates UI state.
@@ -589,17 +841,19 @@ impl AppState {
                 if !self.dragging_scrollbar || self.layout.diff_scrollbar.height == 0 {
                     return false;
                 }
-                let prev = self.diff_scroll;
+                self.ensure_diff_cache();
+                let prev = self.diff_cache.scroll;
                 let sb = self.layout.diff_scrollbar;
                 let clamped_row = row.clamp(sb.y, sb.y + sb.height - 1);
                 let track_y = clamped_row - sb.y;
-                if let Some(file) = self.active_file() {
-                    let total_rows = total_diff_rows(file);
+                if !self.diff_cache.rows.is_empty() {
                     let viewport = self.effective_diff_viewport();
-                    self.diff_scroll =
-                        diff_scroll_for_scrollbar_y(track_y, sb.height, total_rows, viewport);
+                    let next = self
+                        .diff_cache
+                        .scroll_for_scrollbar_y(track_y, sb.height, viewport);
+                    self.set_diff_scroll(next);
                 }
-                self.diff_scroll != prev
+                self.diff_cache.scroll != prev
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.dragging_scrollbar = false;
@@ -611,19 +865,21 @@ impl AppState {
         }
     }
 
-    /// Largest valid vertical scroll offset for the active diff file.
+    /// Largest valid vertical scroll offset in `usize` rows for the active diff file.
+    pub fn max_diff_scroll_usize(&self) -> usize {
+        self.diff_cache.max_scroll(self.layout.diff_inner.height)
+    }
+
+    /// Largest valid vertical scroll offset clamped to `u16` for legacy callers.
     pub fn max_diff_scroll(&self) -> u16 {
-        let total = self.active_file().map(total_diff_rows).unwrap_or(0);
-        if self.layout.diff_inner.height > 0 {
-            total.saturating_sub(self.layout.diff_inner.height)
-        } else {
-            total.saturating_sub(1)
-        }
+        u16::try_from(self.max_diff_scroll_usize()).unwrap_or(u16::MAX)
     }
 
     /// Keeps diff scroll within valid bounds after resizes or file switches.
     pub fn clamp_diff_scroll(&mut self) {
-        self.diff_scroll = self.diff_scroll.min(self.max_diff_scroll());
+        self.ensure_diff_cache();
+        let clamped = self.diff_cache.scroll.min(self.max_diff_scroll_usize());
+        self.set_diff_scroll(clamped);
     }
 
     /// True when (col, row) lands on the right-border diff scrollbar hitbox.
@@ -661,39 +917,47 @@ impl AppState {
 
     /// Handles a click on track row track_y by jumping to a marker or scrubbing.
     fn click_scrollbar_at(&mut self, track_y: u16) {
-        let Some(file) = self.active_file() else {
+        self.ensure_diff_cache();
+        if self.diff_cache.rows.is_empty() {
             return;
-        };
+        }
         let track_height = self.layout.diff_scrollbar.height;
-        let total_rows = total_diff_rows(file);
         let viewport = self.effective_diff_viewport();
-        let markers = finding_markers(file);
 
-        let hit_marker = markers
+        let hit_marker = self
+            .diff_cache
+            .markers
             .iter()
-            .filter(|m| scrollbar_row_for_diff_row(m.row, total_rows, track_height) == track_y)
+            .filter(|m| {
+                self.diff_cache
+                    .scrollbar_row_for_diff_row(m.row, track_height)
+                    == track_y
+            })
             .max_by_key(|m| (m.severity, self.selected_finding == Some(m.finding_idx)))
             .copied();
 
         if let Some(marker) = hit_marker {
             self.selected_finding = Some(marker.finding_idx);
-            self.diff_scroll = self.finding_jump_scroll(marker.row);
+            let target = self.finding_jump_scroll(marker.row);
+            self.set_diff_scroll(target);
         } else {
-            self.diff_scroll =
-                diff_scroll_for_scrollbar_y(track_y, track_height, total_rows, viewport);
+            let target = self
+                .diff_cache
+                .scroll_for_scrollbar_y(track_y, track_height, viewport);
+            self.set_diff_scroll(target);
         }
     }
 
     /// Clamped scroll offset placing a finding near the upper third of the viewport.
-    fn finding_jump_scroll(&self, finding_row: u16) -> u16 {
-        let viewport = self.layout.diff_inner.height;
+    fn finding_jump_scroll(&self, finding_row: usize) -> usize {
+        let viewport = usize::from(self.layout.diff_inner.height);
         if viewport == 0 {
             return finding_row.saturating_sub(1);
         }
-        let top_margin = viewport.saturating_sub(1 + CALLOUT_ROWS) / 3;
+        let top_margin = viewport.saturating_sub(1 + usize::from(CALLOUT_ROWS)) / 3;
         finding_row
             .saturating_sub(top_margin)
-            .min(self.max_diff_scroll())
+            .min(self.max_diff_scroll_usize())
     }
 
     /// Resolves a terminal row inside the tree pane into an index in visible_rows().
@@ -752,21 +1016,18 @@ impl AppState {
                 focus_changed || self.selected_row != prev_row
             }
             ActivePane::Diff => {
-                let prev_scroll = self.diff_scroll;
+                self.ensure_diff_cache();
+                let prev_scroll = self.diff_cache.scroll;
+                let step = usize::from(DIFF_SCROLL_LINES);
                 self.clear_status();
-                match dir {
-                    ScrollDir::Up => {
-                        self.diff_scroll = self.diff_scroll.saturating_sub(DIFF_SCROLL_LINES);
-                    }
-                    ScrollDir::Down => {
-                        let max_scroll = self.max_diff_scroll();
-                        self.diff_scroll = self
-                            .diff_scroll
-                            .saturating_add(DIFF_SCROLL_LINES)
-                            .min(max_scroll);
-                    }
-                }
-                focus_changed || self.diff_scroll != prev_scroll
+                let next_scroll = match dir {
+                    ScrollDir::Up => prev_scroll.saturating_sub(step),
+                    ScrollDir::Down => prev_scroll
+                        .saturating_add(step)
+                        .min(self.max_diff_scroll_usize()),
+                };
+                self.set_diff_scroll(next_scroll);
+                focus_changed || self.diff_cache.scroll != prev_scroll
             }
         }
     }
@@ -782,15 +1043,20 @@ impl AppState {
     /// Scrolls or moves selection down by one page.
     pub fn page_down(&mut self) {
         self.clear_status();
-        let step = self.page_step();
+        let step = usize::from(self.page_step());
         match self.active_pane {
             ActivePane::Tree => {
-                let target = self.selected_row.saturating_add(usize::from(step));
+                let target = self.selected_row.saturating_add(step);
                 self.select_row(target);
             }
             ActivePane::Diff => {
-                let max_scroll = self.max_diff_scroll();
-                self.diff_scroll = self.diff_scroll.saturating_add(step).min(max_scroll);
+                self.ensure_diff_cache();
+                let next = self
+                    .diff_cache
+                    .scroll
+                    .saturating_add(step)
+                    .min(self.max_diff_scroll_usize());
+                self.set_diff_scroll(next);
             }
         }
     }
@@ -798,14 +1064,16 @@ impl AppState {
     /// Scrolls or moves selection up by one page.
     pub fn page_up(&mut self) {
         self.clear_status();
-        let step = self.page_step();
+        let step = usize::from(self.page_step());
         match self.active_pane {
             ActivePane::Tree => {
-                let target = self.selected_row.saturating_sub(usize::from(step));
+                let target = self.selected_row.saturating_sub(step);
                 self.select_row(target);
             }
             ActivePane::Diff => {
-                self.diff_scroll = self.diff_scroll.saturating_sub(step);
+                self.ensure_diff_cache();
+                let next = self.diff_cache.scroll.saturating_sub(step);
+                self.set_diff_scroll(next);
             }
         }
     }
@@ -815,7 +1083,10 @@ impl AppState {
         self.clear_status();
         match self.active_pane {
             ActivePane::Tree => self.select_row(0),
-            ActivePane::Diff => self.diff_scroll = 0,
+            ActivePane::Diff => {
+                self.ensure_diff_cache();
+                self.set_diff_scroll(0);
+            }
         }
     }
 
@@ -827,7 +1098,11 @@ impl AppState {
                 let last = self.visible_rows().len().saturating_sub(1);
                 self.select_row(last);
             }
-            ActivePane::Diff => self.diff_scroll = self.max_diff_scroll(),
+            ActivePane::Diff => {
+                self.ensure_diff_cache();
+                let bottom = self.max_diff_scroll_usize();
+                self.set_diff_scroll(bottom);
+            }
         }
     }
 
@@ -852,8 +1127,13 @@ impl AppState {
                 self.select_row((self.selected_row + 1).min(row_count - 1));
             }
             ActivePane::Diff => {
-                let max_scroll = self.max_diff_scroll();
-                self.diff_scroll = self.diff_scroll.saturating_add(1).min(max_scroll);
+                self.ensure_diff_cache();
+                let next = self
+                    .diff_cache
+                    .scroll
+                    .saturating_add(1)
+                    .min(self.max_diff_scroll_usize());
+                self.set_diff_scroll(next);
             }
         }
     }
@@ -866,7 +1146,9 @@ impl AppState {
                 self.select_row(self.selected_row.saturating_sub(1));
             }
             ActivePane::Diff => {
-                self.diff_scroll = self.diff_scroll.saturating_sub(1);
+                self.ensure_diff_cache();
+                let next = self.diff_cache.scroll.saturating_sub(1);
+                self.set_diff_scroll(next);
             }
         }
     }
@@ -907,24 +1189,24 @@ impl AppState {
 
     /// Jumps diff_scroll to the next (forward = true) or previous finding.
     pub fn jump_finding(&mut self, forward: bool) {
-        let Some(file) = self.active_file() else {
-            return;
-        };
-        let offsets = finding_scroll_offsets(file);
-        if offsets.is_empty() {
+        self.ensure_diff_cache();
+        let count = self.diff_cache.markers.len();
+        if count == 0 {
             return;
         }
 
         let next_idx = match self.selected_finding {
             None if forward => 0,
-            None => offsets.len() - 1,
-            Some(curr) if forward => (curr + 1) % offsets.len(),
-            Some(0) => offsets.len() - 1,
+            None => count - 1,
+            Some(curr) if forward => (curr + 1) % count,
+            Some(0) => count - 1,
             Some(curr) => curr - 1,
         };
 
+        let target_row = self.diff_cache.markers[next_idx].row;
         self.selected_finding = Some(next_idx);
-        self.diff_scroll = self.finding_jump_scroll(offsets[next_idx]);
+        let scroll = self.finding_jump_scroll(target_row);
+        self.set_diff_scroll(scroll);
     }
 
     /// Marks the active package approved, or opens confirmation for `CRITICAL` findings.
@@ -1089,7 +1371,8 @@ impl AppState {
 
     /// Resets diff scroll and finding cursor when switching files.
     fn reset_diff_view(&mut self) {
-        self.diff_scroll = 0;
+        self.ensure_diff_cache();
+        self.set_diff_scroll(0);
         self.selected_finding = None;
         self.dragging_scrollbar = false;
     }
@@ -1168,6 +1451,7 @@ pub fn finding_markers(file: &FileAudit) -> Vec<FindingMarker> {
 }
 
 /// Visual row offset of each anchored finding in a file's rendered diff.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn finding_scroll_offsets(file: &FileAudit) -> Vec<u16> {
     finding_markers(file).into_iter().map(|m| m.row).collect()
 }
@@ -1183,6 +1467,7 @@ pub fn scrollbar_row_for_diff_row(diff_row: u16, total_rows: u16, track_height: 
 }
 
 /// Maps a scrollbar track row back to a clamped diff scroll offset.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn diff_scroll_for_scrollbar_y(
     track_y: u16,
     track_height: u16,
@@ -2435,5 +2720,73 @@ mod tests {
         assert!(state.search_active);
         assert_eq!(state.search_query, "a");
         assert!(!state.should_quit);
+    }
+
+    #[test]
+    fn diff_view_cache_rebuilds_only_on_file_switch_or_report_replace() {
+        let mut state = cargo_state();
+        state.layout = standard_layout();
+
+        assert_eq!(state.diff_cache.rebuilds, 1);
+        assert_eq!(state.diff_cache.line_num_width, 3);
+        assert_eq!(state.diff_cache.markers.len(), 2);
+        assert_eq!(
+            state.diff_cache.total_rows(),
+            usize::from(total_diff_rows(state.active_file().unwrap()))
+        );
+
+        // Scrolling, finding jumps, and clamping on the same file must not rebuild the cache.
+        state.active_pane = ActivePane::Diff;
+        state.move_down();
+        state.page_down();
+        state.jump_finding(true);
+        state.clamp_diff_scroll();
+        assert_eq!(state.diff_cache.rebuilds, 1);
+
+        // Switching to `Cargo.toml` invalidates and rebuilds once for the new file.
+        state.active_pane = ActivePane::Tree;
+        state.select_row(2);
+        assert_eq!(state.diff_cache.rebuilds, 2);
+        assert_eq!(state.diff_cache.scroll, 0);
+        assert!(state.diff_cache.markers.is_empty());
+
+        // Replacing the report forces a rebuild even if the active file indices match `(0, 0)`.
+        let fresh = demo::build_report(AuditMode::Cargo, "--demo cargo".to_string(), true);
+        state.apply_report(fresh);
+        assert_eq!(state.diff_cache.rebuilds, 3);
+        assert_eq!(state.diff_cache.markers.len(), 2);
+    }
+
+    #[test]
+    fn diff_view_cache_supports_usize_scroll_beyond_u16_max() {
+        let mut state = large_file_state(70_000);
+        state.active_pane = ActivePane::Diff;
+
+        let u16_cap = usize::from(u16::MAX);
+        assert_eq!(state.diff_cache.line_num_width, 5);
+        assert!(state.diff_cache.total_rows() > u16_cap);
+        assert!(state.max_diff_scroll_usize() > u16_cap);
+
+        state.jump_bottom();
+        let bottom = state.max_diff_scroll_usize();
+        assert_eq!(state.diff_scroll_offset(), bottom);
+        assert!(state.diff_scroll_offset() > u16_cap);
+
+        // Staying at bottom clamps cleanly, and stepping up moves by 1 in `usize` space.
+        state.move_down();
+        assert_eq!(state.diff_scroll_offset(), bottom);
+        state.move_up();
+        assert_eq!(state.diff_scroll_offset(), bottom - 1);
+
+        // Dragging the scrollbar to the bottom track row scrubs all the way past `u16::MAX`.
+        let sb = state.layout.diff_scrollbar;
+        assert_eq!(
+            state.diff_cache.scroll_for_scrollbar_y(
+                sb.height - 1,
+                sb.height,
+                state.layout.diff_inner.height
+            ),
+            bottom
+        );
     }
 }
