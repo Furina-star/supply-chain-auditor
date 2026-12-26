@@ -1,6 +1,5 @@
 //! Right pane rendering unified diff hunks with inline 3-row AST callout cards.
 
-use auditor_core::diff::findings_for_line;
 use auditor_core::model::{AuditMode, DiffLine, DiffLineKind, FileAudit, Finding, Severity};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -9,9 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-use crate::app::{
-    ActivePane, AppState, finding_markers, scrollbar_row_for_diff_row, total_diff_rows,
-};
+use crate::app::{ActivePane, AppState, DiffRow, DiffViewCache};
 use crate::theme::Theme;
 use crate::ui::{badge_text_style, sanitize_terminal_text};
 
@@ -30,7 +27,10 @@ pub(super) fn scrollbar_rect(pane_area: Rect, enabled: bool) -> Rect {
 }
 
 /// Renders the right-hand diff viewer with inline AST finding callouts.
-pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
+pub fn render(frame: &mut Frame, area: Rect, app: &mut AppState, theme: &Theme) {
+    // Keep the flat row cache fresh even if a caller/test mutated selection directly.
+    app.ensure_diff_cache();
+
     let focused = app.active_pane == ActivePane::Diff;
     let border_color = if focused { theme.accent } else { theme.border };
 
@@ -40,11 +40,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         .map(|file| file.analyzer.header_tag())
         .unwrap_or("CLEAN");
 
-    let inner_height = area.height.saturating_sub(2);
-    let total_rows = app.active_file().map(total_diff_rows).unwrap_or(0);
+    let inner_height = usize::from(area.height.saturating_sub(2));
+    let total_rows = app.diff_cache.total_rows();
+    let scroll = app.diff_scroll_offset();
     let pct_prefix = if total_rows > inner_height && inner_height > 0 {
-        let max_scroll = usize::from(total_rows.saturating_sub(inner_height)).max(1);
-        let pct = (usize::from(app.diff_scroll) * 100 / max_scroll).min(100);
+        let max_scroll = total_rows.saturating_sub(inner_height).max(1);
+        // Wide u128 math keeps `scroll * 100` from wrapping on huge files.
+        let pct = ((scroll as u128) * 100 / (max_scroll as u128)).min(100);
         format!("{pct}% · ")
     } else {
         String::new()
@@ -102,24 +104,33 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         return;
     };
 
-    let lines = build_diff_lines(file, app.selected_finding, usize::from(inner.width), theme);
-    let paragraph = Paragraph::new(lines)
-        .style(Style::default().bg(theme.bg))
-        .scroll((app.diff_scroll, 0));
-
-    frame.render_widget(paragraph, inner);
+    let viewport_h = usize::from(inner.height);
+    let lines = build_visible_diff_lines(
+        file,
+        &app.diff_cache,
+        app.selected_finding,
+        scroll,
+        viewport_h,
+        usize::from(inner.width),
+        theme,
+    );
+    // No `.scroll((u16, 0))` needed here since `lines` is already sliced to the visible
+    // viewport and that also sidesteps Ratatui's 65,535-line u16 scroll cap.
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.bg)),
+        inner,
+    );
 
     let scrollbar = scrollbar_rect(area, true);
     if scrollbar.width > 0 {
         let track_h = usize::from(scrollbar.height);
         // Aggregate findings landing on the same track cell to track severity, count, and focus.
         let mut track_markers: Vec<Option<TrackMarker>> = vec![None; track_h];
-        for marker in finding_markers(file) {
-            let y = usize::from(scrollbar_row_for_diff_row(
-                marker.row,
-                total_rows,
-                scrollbar.height,
-            ));
+        for marker in &app.diff_cache.markers {
+            let y = usize::from(
+                app.diff_cache
+                    .scrollbar_row_for_diff_row(marker.row, scrollbar.height),
+            );
             let is_selected = app.selected_finding == Some(marker.finding_idx);
             match &mut track_markers[y] {
                 None => {
@@ -140,9 +151,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, theme: &Theme) {
         render_border_scrollbar(
             frame.buffer_mut(),
             scrollbar,
-            usize::from(total_rows),
-            usize::from(inner.height),
-            usize::from(app.diff_scroll),
+            total_rows,
+            viewport_h,
+            scroll,
             &track_markers,
             focused,
             theme,
@@ -291,58 +302,86 @@ fn build_pane_title(app: &AppState) -> String {
     sanitize_terminal_text(&title).into_owned()
 }
 
-/// Builds styled diff rows and inline 3-row AST callout cards for file.
-fn build_diff_lines<'a>(
+/// Builds only the styled diff and callout lines visible within `scroll..scroll + viewport_h`.
+fn build_visible_diff_lines<'a>(
     file: &'a FileAudit,
+    cache: &DiffViewCache,
     selected_finding: Option<usize>,
+    scroll: usize,
+    viewport_h: usize,
     width: usize,
     theme: &Theme,
 ) -> Vec<Line<'a>> {
-    let mut out = Vec::new();
-    let mut finding_cursor: usize = 0;
+    let start = scroll.min(cache.rows.len());
+    let end = start.saturating_add(viewport_h).min(cache.rows.len());
+    let mut out = Vec::with_capacity(end.saturating_sub(start));
 
-    for (hunk_idx, hunk) in file.hunks.iter().enumerate() {
-        if hunk_idx > 0 {
-            out.push(Line::raw(""));
-        }
+    for row in &cache.rows[start..end] {
+        out.push(render_cached_row(
+            file,
+            *row,
+            cache.line_num_width,
+            selected_finding,
+            width,
+            theme,
+        ));
+    }
 
-        out.push(
+    out
+}
+
+/// Converts one cached `DiffRow` entry into its styled Ratatui `Line`.
+fn render_cached_row<'a>(
+    file: &'a FileAudit,
+    row: DiffRow,
+    line_num_width: usize,
+    selected_finding: Option<usize>,
+    width: usize,
+    theme: &Theme,
+) -> Line<'a> {
+    match row {
+        DiffRow::HunkSeparator => Line::raw(""),
+        DiffRow::HunkHeader { hunk_idx } => {
+            let hunk = &file.hunks[hunk_idx];
             Line::from(Span::styled(
                 format!(" {} ", sanitize_terminal_text(&hunk.header)),
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ))
-            .style(Style::default().bg(theme.surface)),
-        );
-
-        for line in &hunk.lines {
-            let line_severity = findings_for_line(&file.findings, line.new_line)
-                .map(|f| f.severity)
-                .max();
-            out.push(render_diff_line(line, line_severity, theme));
-
-            for finding in findings_for_line(&file.findings, line.new_line) {
-                let is_selected = selected_finding == Some(finding_cursor);
-                push_callout_lines(&mut out, finding, is_selected, width, theme);
-                finding_cursor += 1;
-            }
+            .style(Style::default().bg(theme.surface))
+        }
+        DiffRow::CodeLine {
+            hunk_idx,
+            line_idx,
+            max_severity,
+        } => {
+            let line = &file.hunks[hunk_idx].lines[line_idx];
+            render_diff_line(line, max_severity, line_num_width, theme)
+        }
+        DiffRow::Callout {
+            file_finding_idx,
+            marker_idx,
+            card_row,
+        } => {
+            let finding = &file.findings[file_finding_idx];
+            let is_selected = selected_finding == Some(marker_idx);
+            render_callout_row(finding, is_selected, card_row, width, theme)
         }
     }
-
-    out
 }
 
 /// Renders one numbered diff line on a transparent canvas with severity gutters.
 fn render_diff_line<'a>(
     line: &'a DiffLine,
     line_severity: Option<Severity>,
+    line_num_width: usize,
     theme: &Theme,
 ) -> Line<'a> {
-    let line_num = line
-        .new_line
-        .or(line.old_line)
-        .map_or_else(|| "   ".to_string(), |n| format!("{n:>3}"));
+    let line_num = line.new_line.or(line.old_line).map_or_else(
+        || " ".repeat(line_num_width),
+        |n| format!("{n:>line_num_width$}"),
+    );
 
     let marker = match line.kind {
         DiffLineKind::Added => '+',
@@ -380,14 +419,14 @@ fn render_diff_line<'a>(
     .style(Style::default().bg(theme.bg))
 }
 
-/// Appends a 3-row transparent AST finding callout card (CALLOUT_ROWS == 3).
-fn push_callout_lines<'a>(
-    out: &mut Vec<Line<'a>>,
+/// Renders one row (`0` = top border, `1` = message, `2` = bottom border) of a callout card.
+fn render_callout_row<'a>(
     finding: &'a Finding,
     is_selected: bool,
+    card_row: u8,
     pane_width: usize,
     theme: &Theme,
-) {
+) -> Line<'a> {
     let accent = match finding.severity {
         Severity::Critical => theme.crit,
         Severity::High | Severity::Warn => theme.warn,
@@ -397,61 +436,64 @@ fn push_callout_lines<'a>(
     let indent = if pane_width >= 48 { "       " } else { "  " };
     // Reserve columns for borders and clamp cleanly on narrow terminals.
     let box_inner = pane_width.saturating_sub(indent.len() + 3).max(10);
-    let horizontal = "─".repeat(box_inner);
-
-    let (border_style, prefix_len, msg_style, prefix_span) = if is_selected {
-        (
-            Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            2usize,
-            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            Span::styled(
-                "▸ ",
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ),
-        )
+    let border_style = if is_selected {
+        Style::default().fg(accent).add_modifier(Modifier::BOLD)
     } else {
-        (
-            Style::default().fg(accent),
-            1usize,
-            Style::default().fg(theme.fg),
-            Span::raw(" "),
-        )
+        Style::default().fg(accent)
     };
 
-    // Row 1: Top border.
-    out.push(Line::from(vec![
-        Span::raw(indent),
-        Span::styled(format!("╭{horizontal}╮"), border_style),
-    ]));
+    match card_row {
+        0 => {
+            let horizontal = "─".repeat(box_inner);
+            Line::from(vec![
+                Span::raw(indent),
+                Span::styled(format!("╭{horizontal}╮"), border_style),
+            ])
+        }
+        1 => {
+            let (prefix_len, msg_style, prefix_span) = if is_selected {
+                (
+                    2usize,
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                    Span::styled(
+                        "▸ ",
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    ),
+                )
+            } else {
+                (1usize, Style::default().fg(theme.fg), Span::raw(" "))
+            };
 
-    // Row 2: Text-only severity badge + truncated message padded to the right border.
-    let badge_text = format!(
-        "[{} {}]",
-        sanitize_terminal_text(&finding.rule_id),
-        finding.severity.badge()
-    );
-    let badge_len = Span::raw(badge_text.as_str()).width();
-    let msg_budget = box_inner.saturating_sub(prefix_len + badge_len + 3);
-    let clean_msg = sanitize_terminal_text(&finding.message);
-    let msg = truncate_to_width(&clean_msg, msg_budget);
-    let msg_len = Span::raw(msg.as_str()).width();
-    let used = prefix_len + badge_len + 2 + msg_len;
-    let right_pad = " ".repeat(box_inner.saturating_sub(used));
+            let badge_text = format!(
+                "[{} {}]",
+                sanitize_terminal_text(&finding.rule_id),
+                finding.severity.badge()
+            );
+            let badge_len = Span::raw(badge_text.as_str()).width();
+            let msg_budget = box_inner.saturating_sub(prefix_len + badge_len + 3);
+            let clean_msg = sanitize_terminal_text(&finding.message);
+            let msg = truncate_to_width(&clean_msg, msg_budget);
+            let msg_len = Span::raw(msg.as_str()).width();
+            let used = prefix_len + badge_len + 2 + msg_len;
+            let right_pad = " ".repeat(box_inner.saturating_sub(used));
 
-    out.push(Line::from(vec![
-        Span::raw(indent),
-        Span::styled("│", border_style),
-        prefix_span,
-        Span::styled(badge_text, badge_text_style(accent, theme)),
-        Span::styled(format!("  {msg}{right_pad}"), msg_style),
-        Span::styled("│", border_style),
-    ]));
-
-    // Row 3: Bottom border.
-    out.push(Line::from(vec![
-        Span::raw(indent),
-        Span::styled(format!("╰{horizontal}╯"), border_style),
-    ]));
+            Line::from(vec![
+                Span::raw(indent),
+                Span::styled("│", border_style),
+                prefix_span,
+                Span::styled(badge_text, badge_text_style(accent, theme)),
+                Span::styled(format!("  {msg}{right_pad}"), msg_style),
+                Span::styled("│", border_style),
+            ])
+        }
+        _ => {
+            let horizontal = "─".repeat(box_inner);
+            Line::from(vec![
+                Span::raw(indent),
+                Span::styled(format!("╰{horizontal}╯"), border_style),
+            ])
+        }
+    }
 }
 
 /// Truncates text to at most max_width display columns with an ellipsis.
@@ -487,7 +529,6 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::total_diff_rows;
     use crate::demo;
 
     // Collects the rendered text of one Line by concatenating its spans.
@@ -498,10 +539,22 @@ mod tests {
     #[test]
     fn diff_lines_use_transparent_bg_and_flag_finding_lines() {
         let theme = Theme::default();
-        let report = demo::build_report(AuditMode::Cargo, "--demo cargo".to_string(), true);
-        let build_rs = &report.packages[0].files[0];
+        let app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        let build_rs = &app.report.packages[0].files[0];
 
-        let lines = build_diff_lines(build_rs, None, 80, &theme);
+        let lines = build_visible_diff_lines(
+            build_rs,
+            &app.diff_cache,
+            None,
+            0,
+            app.diff_cache.total_rows(),
+            80,
+            &theme,
+        );
 
         // No diff row or callout row should carry opaque add_bg or crit_bg fills.
         for line in &lines {
@@ -535,11 +588,23 @@ mod tests {
     #[test]
     fn callout_cards_preserve_row_count_and_distinguish_selected_state() {
         let theme = Theme::default();
-        let report = demo::build_report(AuditMode::Cargo, "--demo cargo".to_string(), true);
-        let build_rs = &report.packages[0].files[0];
+        let app = AppState::new(demo::build_report(
+            AuditMode::Cargo,
+            "--demo cargo".to_string(),
+            true,
+        ));
+        let build_rs = &app.report.packages[0].files[0];
 
-        let lines = build_diff_lines(build_rs, Some(0), 80, &theme);
-        assert_eq!(lines.len(), usize::from(total_diff_rows(build_rs)));
+        let lines = build_visible_diff_lines(
+            build_rs,
+            &app.diff_cache,
+            Some(0),
+            0,
+            app.diff_cache.total_rows(),
+            80,
+            &theme,
+        );
+        assert_eq!(lines.len(), app.diff_cache.total_rows());
 
         // No callout span should carry opaque background fills.
         for line in &lines {
@@ -659,7 +724,7 @@ mod tests {
         let backend = TestBackend::new(60, 20);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
         terminal
-            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .draw(|frame| render(frame, frame.area(), &mut app, &theme))
             .expect("diff pane should render");
         let buf = terminal.backend().buffer();
 
@@ -753,7 +818,7 @@ mod tests {
 
         let theme = Theme::default();
         let mut app = AppState::new(report);
-        app.diff_scroll = 1200;
+        app.set_diff_scroll(1200);
 
         let sb_narrow = scrollbar_rect(Rect::new(0, 0, 11, 20), true);
         assert_eq!(sb_narrow.width, 0);
@@ -761,7 +826,7 @@ mod tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
         terminal
-            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .draw(|frame| render(frame, frame.area(), &mut app, &theme))
             .expect("large diff pane should render");
     }
 
@@ -883,7 +948,7 @@ mod tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
         terminal
-            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .draw(|frame| render(frame, frame.area(), &mut app, &theme))
             .expect("brave-bin diff pane should render");
 
         let buf = terminal.backend().buffer();
@@ -924,7 +989,7 @@ mod tests {
         app.expanded = vec![false, true];
         app.selected_row = 2;
         terminal
-            .draw(|frame| render(frame, frame.area(), &app, &theme))
+            .draw(|frame| render(frame, frame.area(), &mut app, &theme))
             .expect("bibata diff pane should render");
 
         let buf2 = terminal.backend().buffer();
@@ -958,8 +1023,9 @@ mod tests {
             line: Some(1),
             message: "警告テスト".repeat(10),
         };
-        let mut lines = Vec::new();
-        push_callout_lines(&mut lines, &finding, false, 60, &theme);
+        let lines: Vec<Line<'_>> = (0..3)
+            .map(|card_row| render_callout_row(&finding, false, card_row, 60, &theme))
+            .collect();
 
         assert_eq!(lines.len(), 3);
         let top_w = lines[0].width();
@@ -967,5 +1033,102 @@ mod tests {
         let bot_w = lines[2].width();
         assert_eq!(mid_w, top_w);
         assert_eq!(bot_w, top_w);
+    }
+
+    #[test]
+    fn virtualized_render_slices_only_viewport_and_scrolls_past_u16_max() {
+        use auditor_core::model::{
+            AnalyzerKind, AuditReport, Decision, DiffHunk, PackageAudit, RiskBand,
+        };
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let line_count = 70_000u32;
+        let lines: Vec<DiffLine> = (1..=line_count)
+            .map(|n| DiffLine {
+                old_line: None,
+                new_line: Some(n),
+                kind: DiffLineKind::Added,
+                content: format!("let x_{n} = {n};"),
+            })
+            .collect();
+
+        let report = AuditReport {
+            mode: AuditMode::Cargo,
+            command: "audit cargo".to_string(),
+            dry_run: true,
+            risk_score: 80,
+            risk_band: RiskBand::High,
+            decision: Decision::Pending,
+            packages: vec![PackageAudit {
+                name: "giant-crate".to_string(),
+                old_version: None,
+                new_version: "1.0.0".to_string(),
+                dependency_path: vec![],
+                status_note: None,
+                decision: Decision::Pending,
+                files: vec![FileAudit {
+                    path: "build.rs".to_string(),
+                    is_new: true,
+                    analyzer: AnalyzerKind::SynAst,
+                    hunks: vec![DiffHunk {
+                        header: format!("@@ -0,0 +1,{line_count} @@"),
+                        lines,
+                    }],
+                    findings: vec![Finding {
+                        rule_id: "R-RS02".to_string(),
+                        severity: Severity::Critical,
+                        analyzer: AnalyzerKind::SynAst,
+                        line: Some(68_500),
+                        message: "late past u16".to_string(),
+                    }],
+                }],
+            }],
+        };
+
+        let theme = Theme::default();
+        let mut app = AppState::new(report);
+        app.active_pane = ActivePane::Diff;
+        app.set_diff_scroll(68_498);
+
+        let file = app.active_file().expect("giant file should be active");
+        let visible = build_visible_diff_lines(
+            file,
+            &app.diff_cache,
+            app.selected_finding,
+            app.diff_scroll_offset(),
+            22,
+            78,
+            &theme,
+        );
+        // Only the 22 visible rows are constructed, never all 70,004 rows.
+        assert_eq!(visible.len(), 22);
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render(frame, frame.area(), &mut app, &theme))
+            .expect("giant file past u16::MAX should render");
+
+        let buf = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..24u16 {
+            for x in 0..80u16 {
+                screen.push_str(buf[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("68500 + let x_68500 = 68500;"));
+        assert!(screen.contains("[R-RS02 CRITICAL]"));
+        assert!(screen.contains("late past u16"));
+
+        // Scrolling directly onto the middle row of a callout card slices it cleanly.
+        app.set_diff_scroll(68_502);
+        terminal
+            .draw(|frame| render(frame, frame.area(), &mut app, &theme))
+            .expect("partially scrolled callout card should render");
+        let buf2 = terminal.backend().buffer();
+        let first_inner_row: String = (1..79u16).map(|x| buf2[(x, 1)].symbol()).collect();
+        assert!(first_inner_row.contains("[R-RS02 CRITICAL]"));
     }
 }
