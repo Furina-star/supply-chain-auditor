@@ -19,6 +19,7 @@ pub enum AppEvent {
     Key(KeyEvent),
     Mouse(MouseEvent),
     Resize,
+    AuditProgress(String),
     AuditComplete {
         report: Box<AuditReport>,
         aur_snapshots: Vec<(AurPackageInfo, AurFetchedFiles)>,

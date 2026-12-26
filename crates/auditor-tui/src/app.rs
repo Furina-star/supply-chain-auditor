@@ -494,6 +494,16 @@ impl AppState {
         self.set_status(StatusKind::Info, msg);
     }
 
+    /// Updates the live scan progress label while a background audit is still running.
+    pub fn update_scan_progress(&mut self, message: impl Into<String>) {
+        if !self.scanning {
+            return;
+        }
+        let msg = message.into();
+        self.scan_status = Some(msg.clone());
+        self.set_status(StatusKind::Info, msg);
+    }
+
     /// Marks every package present in `self.quarantine` as [`Decision::Quarantined`].
     fn sync_quarantined_decisions(&mut self) -> usize {
         let mode = self.report.mode;
@@ -2840,5 +2850,41 @@ mod tests {
         assert_eq!(state.severity_counts(), (0, 0, 0));
         assert_eq!(state.matching_package_count(), 0);
         assert!(state.visible_rows().is_empty());
+    }
+
+    #[test]
+    fn update_scan_progress_updates_status_while_scanning_and_ignores_late_events() {
+        let placeholder = AuditReport {
+            mode: AuditMode::Aur,
+            command: "audit aur".to_string(),
+            dry_run: true,
+            risk_score: 0,
+            risk_band: auditor_core::model::RiskBand::Clean,
+            decision: Decision::Pending,
+            packages: Vec::new(),
+        };
+        let mut state = AppState::new(placeholder);
+        state.start_scanning("Scanning AUR packages...");
+
+        state.update_scan_progress("Scanning AUR packages (3/10): yay...");
+        assert!(state.scanning);
+        assert_eq!(
+            state.scan_status.as_deref(),
+            Some("Scanning AUR packages (3/10): yay...")
+        );
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Scanning AUR packages (3/10): yay...")
+        );
+
+        let done = demo::build_report(AuditMode::Aur, "audit aur".to_string(), true);
+        state.apply_report(done);
+        let final_banner = state.status_message.clone();
+
+        // Late progress messages arriving after completion must not clobber the finished state.
+        state.update_scan_progress("Scanning AUR packages (10/10): late...");
+        assert!(!state.scanning);
+        assert_eq!(state.scan_status, None);
+        assert_eq!(state.status_message, final_banner);
     }
 }

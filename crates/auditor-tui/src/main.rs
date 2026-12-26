@@ -23,7 +23,7 @@ use auditor_core::config::{
     load_config, load_quarantine,
 };
 use auditor_core::engines::aur::{
-    AurAuditOptions, AurFetchedFiles, AurPackageInfo, audit_aur, audit_aur_with_snapshots,
+    AurAuditOptions, AurFetchedFiles, AurPackageInfo, audit_aur, audit_aur_with_progress,
     default_aur_cache_dir, ensure_arch_environment,
 };
 use auditor_core::engines::cargo::{CargoAuditOptions, audit_cargo};
@@ -342,15 +342,26 @@ impl BackgroundAudit {
         }
     }
 
-    /// Runs the configured background audit and returns the scored report plus any AUR snapshots.
-    async fn execute(self) -> Result<TuiAuditOutcome> {
+    /// Runs the configured background audit and streams progress updates to the TUI channel.
+    async fn execute(
+        self,
+        event_tx: &tokio::sync::mpsc::UnboundedSender<AppEvent>,
+    ) -> Result<TuiAuditOutcome> {
         match self {
             Self::Cargo(options) => Ok(TuiAuditOutcome {
                 report: run_cargo_audit_async(options).await?,
                 aur_snapshots: Vec::new(),
             }),
             Self::Aur(options) => {
-                let outcome = audit_aur_with_snapshots(&options).await?;
+                let tx = event_tx.clone();
+                let outcome = audit_aur_with_progress(&options, move |progress| {
+                    let msg = format!(
+                        "Scanning AUR packages ({}/{}): {}...",
+                        progress.completed, progress.total, progress.package_base
+                    );
+                    let _ = tx.send(AppEvent::AuditProgress(msg));
+                })
+                .await?;
                 Ok(TuiAuditOutcome {
                     report: outcome.report,
                     aur_snapshots: outcome.snapshots,
@@ -428,7 +439,7 @@ async fn tui_event_loop(
     if let Some(job) = background_job {
         app.start_scanning(job.status_message());
         tokio::spawn(async move {
-            let outcome = match job.execute().await {
+            let outcome = match job.execute(&event_tx).await {
                 Ok(scanned) => AppEvent::AuditComplete {
                     report: Box::new(scanned.report),
                     aur_snapshots: scanned.aur_snapshots,
@@ -471,6 +482,10 @@ async fn tui_event_loop(
                 }
                 // Resize wakes the loop so Ratatui automatically re-layouts on the next draw.
                 AppEvent::Resize => {
+                    dirty = true;
+                }
+                AppEvent::AuditProgress(message) => {
+                    app.update_scan_progress(message);
                     dirty = true;
                 }
                 AppEvent::AuditComplete {

@@ -5,11 +5,13 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 use crate::config::{ConfigError, CustomRule};
 use crate::diff::{DEFAULT_CONTEXT_LINES, ensure_finding_hunks, unified_diff};
@@ -32,6 +34,9 @@ const AUR_HTTP_TIMEOUT_SECS: u64 = 15;
 
 // Maximum bytes read for a single AUR cgit text file (PKGBUILD or .install).
 const MAX_CGIT_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+// Keep in-flight AUR cgit fetches bounded so large updates stay fast without hammering aur.archlinux.org.
+const AUR_FETCH_CONCURRENCY: usize = 6;
 
 // User-Agent header sent to AUR endpoints.
 const AUR_USER_AGENT: &str = concat!("supply-chain-auditor/", env!("CARGO_PKG_VERSION"));
@@ -193,7 +198,7 @@ fn extract_rpc_results(payload: AurRpcResponse) -> Result<Vec<AurPackageInfo>, A
 }
 
 /// Fetches AUR RPC v5 metadata for one or more packages in batched requests.
-pub async fn fetch_aur_package_info<S: AsRef<str>>(
+pub async fn fetch_aur_package_info<S: AsRef<str> + Sync>(
     client: &Client,
     packages: &[S],
 ) -> Result<Vec<AurPackageInfo>, AurError> {
@@ -446,16 +451,79 @@ where
     Ok(results)
 }
 
-/// Fetches PKGBUILD and optional `.install` scripts once for all packages sharing `package_base`.
-async fn fetch_package_base_files(
-    client: &Client,
-    package_base: &str,
-    members: &[&AurPackageInfo],
-) -> Result<BTreeMap<String, AurFetchedFiles>, AurError> {
-    fetch_package_base_files_with(package_base, members, |base, filename| async move {
-        fetch_cgit_file(client, &base, &filename).await
-    })
-    .await
+/// Incremental progress update emitted as each unique AUR `package_base` finishes fetching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurFetchProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub package_base: String,
+}
+
+/// Fetches all grouped `package_base` repos concurrently up to `max_concurrency` in-flight tasks.
+async fn fetch_package_bases_concurrent_with<F, Fut, P>(
+    groups: Vec<(String, Vec<AurPackageInfo>)>,
+    max_concurrency: usize,
+    fetch_file: F,
+    mut on_progress: P,
+) -> Result<BTreeMap<String, AurFetchedFiles>, AurError>
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String, AurError>> + Send + 'static,
+    P: FnMut(AurFetchProgress),
+{
+    let total = groups.len();
+    if total == 0 {
+        return Ok(BTreeMap::new());
+    }
+
+    let semaphore = Arc::new(Semaphore::new(max_concurrency.max(1)));
+    let fetch_file = Arc::new(fetch_file);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (package_base, members) in groups {
+        let sem = Arc::clone(&semaphore);
+        let fetch = Arc::clone(&fetch_file);
+        join_set.spawn(async move {
+            // Hold the permit across both PKGBUILD and any `.install` fetch so total
+            // active network workers never exceed `max_concurrency`.
+            let _permit = sem.acquire_owned().await.map_err(|_| {
+                AurError::Command("AUR fetch semaphore closed unexpectedly".to_string())
+            })?;
+            let member_refs: Vec<&AurPackageInfo> = members.iter().collect();
+            let files =
+                fetch_package_base_files_with(&package_base, &member_refs, |base, filename| {
+                    fetch(base, filename)
+                })
+                .await?;
+            Ok::<(String, BTreeMap<String, AurFetchedFiles>), AurError>((package_base, files))
+        });
+    }
+
+    let mut fetched_by_name = BTreeMap::new();
+    let mut completed = 0usize;
+
+    while let Some(joined) = join_set.join_next().await {
+        let outcome =
+            joined.map_err(|err| AurError::Command(format!("AUR fetch worker panicked: {err}")))?;
+        match outcome {
+            Ok((package_base, base_files)) => {
+                fetched_by_name.extend(base_files);
+                completed += 1;
+                on_progress(AurFetchProgress {
+                    completed,
+                    total,
+                    package_base,
+                });
+            }
+            Err(err) => {
+                // Cancel remaining in-flight fetches right away instead of waiting out slow peers...
+                join_set.abort_all();
+                return Err(err);
+            }
+        }
+    }
+
+    Ok(fetched_by_name)
 }
 
 /// Resolves the default XDG data path for cached AUR revisions.
@@ -888,6 +956,13 @@ pub fn resolve_aur_targets<S: AsRef<str>>(requested: &[S]) -> Result<Vec<AurTarg
     Ok(merge_requested_targets(requested, installed))
 }
 
+/// Offloads synchronous `pacman -Qm` discovery into Tokio's blocking pool.
+async fn resolve_aur_targets_async(requested: Vec<String>) -> Result<Vec<AurTarget>, AurError> {
+    tokio::task::spawn_blocking(move || resolve_aur_targets(&requested))
+        .await
+        .map_err(|err| AurError::Command(format!("AUR target discovery task failed: {err}")))?
+}
+
 /// Strips Arch version constraints (`>=`, `<=`, `=`, `<`, `>`) from a dependency spec.
 fn strip_dep_version(spec: &str) -> &str {
     spec.split(['<', '>', '=', ':'])
@@ -1096,14 +1171,19 @@ pub struct AurAuditOutcome {
     pub snapshots: Vec<(AurPackageInfo, AurFetchedFiles)>,
 }
 
-/// Runs a full zero-execution AUR audit and returns both the report and fetched snapshots.
-pub async fn audit_aur_with_snapshots(
+/// Runs a full zero-execution AUR audit while streaming fetch progress updates to `on_progress`.
+pub async fn audit_aur_with_progress<F>(
     options: &AurAuditOptions,
-) -> Result<AurAuditOutcome, AurError> {
+    on_progress: F,
+) -> Result<AurAuditOutcome, AurError>
+where
+    F: FnMut(AurFetchProgress),
+{
     // Compile custom rules before touching `pacman` or the network so invalid `rules.toml` fails fast.
     let custom_rules = CustomRuleRunner::compile_or_load(options.custom_rules.as_deref())?;
 
-    let targets = resolve_aur_targets(&options.packages)?;
+    // Run `pacman -Qm` off the async worker thread so TUI events don't stall during startup.
+    let targets = resolve_aur_targets_async(options.packages.clone()).await?;
     if targets.is_empty() {
         return Ok(AurAuditOutcome {
             report: finalize_aur_report(Vec::new(), options.dry_run),
@@ -1129,11 +1209,27 @@ pub async fn audit_aur_with_snapshots(
     let known_aur_deps: BTreeSet<&str> = dep_infos.iter().map(|dep| dep.name.as_str()).collect();
 
     let grouped_infos = group_infos_by_package_base(&targets, &info_by_name);
-    let mut fetched_by_name: BTreeMap<String, AurFetchedFiles> = BTreeMap::new();
-    for (package_base, members) in &grouped_infos {
-        let base_files = fetch_package_base_files(&client, package_base, members).await?;
-        fetched_by_name.extend(base_files);
-    }
+    let owned_groups: Vec<(String, Vec<AurPackageInfo>)> = grouped_infos
+        .iter()
+        .map(|(base, members)| {
+            (
+                (*base).to_string(),
+                members.iter().map(|info| (*info).clone()).collect(),
+            )
+        })
+        .collect();
+    let fetch_client = client.clone();
+    let mut fetched_by_name = fetch_package_bases_concurrent_with(
+        owned_groups,
+        AUR_FETCH_CONCURRENCY,
+        move |base, filename| {
+            // `reqwest::Client` wraps an Arc internally, so cloning per task is cheap.
+            let client = fetch_client.clone();
+            async move { fetch_cgit_file(&client, &base, &filename).await }
+        },
+        on_progress,
+    )
+    .await?;
 
     let cache_root = options.cache_dir.clone().or_else(default_aur_cache_dir);
     // Read each cached `package_base` once too so split packages don't hit disk repeatedly.
@@ -1188,6 +1284,13 @@ pub async fn audit_aur_with_snapshots(
         report: finalize_aur_report(packages, options.dry_run),
         snapshots,
     })
+}
+
+/// Runs a full zero-execution AUR audit and returns both the report and fetched snapshots.
+pub async fn audit_aur_with_snapshots(
+    options: &AurAuditOptions,
+) -> Result<AurAuditOutcome, AurError> {
+    audit_aur_with_progress(options, |_| {}).await
 }
 
 /// Runs a full zero-execution AUR audit and returns a scored AuditReport.
@@ -2306,5 +2409,70 @@ package_suite-daemon() {
         );
         assert_eq!(split_fetched["suite-docs"].install_script, None);
         assert_eq!(split_fetched["suite-man"].install_script, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_package_bases_concurrent_bounds_in_flight_tasks_and_streams_progress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let groups: Vec<(String, Vec<AurPackageInfo>)> = (0..10)
+            .map(|i| {
+                let name = format!("pkg-{i}");
+                (
+                    name.clone(),
+                    vec![AurPackageInfo {
+                        name: name.clone(),
+                        package_base: name,
+                        version: "1.0.0-1".to_string(),
+                        ..Default::default()
+                    }],
+                )
+            })
+            .collect();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_cb = Arc::clone(&in_flight);
+        let peak_cb = Arc::clone(&peak_in_flight);
+
+        let mut progress_events = Vec::new();
+        let fetched = fetch_package_bases_concurrent_with(
+            groups,
+            3,
+            move |base, filename| {
+                let in_flight = Arc::clone(&in_flight_cb);
+                let peak = Arc::clone(&peak_cb);
+                async move {
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(active, Ordering::SeqCst);
+                    // Yield twice so sibling tasks actually overlap on the runtime without sleeping.
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+
+                    match filename.as_str() {
+                        "PKGBUILD" => Ok(format!("pkgname={base}\npkgver=1.0.0\n")),
+                        other => Err(AurError::HttpStatus {
+                            url: format!("https://aur.archlinux.org/{other}"),
+                            status: 404,
+                        }),
+                    }
+                }
+            },
+            |ev| progress_events.push(ev),
+        )
+        .await
+        .expect("concurrent base fetches should succeed");
+
+        assert_eq!(fetched.len(), 10);
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(peak > 1, "expected concurrent execution, peak was {peak}");
+        assert!(peak <= 3, "semaphore cap exceeded, peak was {peak}");
+
+        assert_eq!(progress_events.len(), 10);
+        assert!(progress_events.iter().all(|ev| ev.total == 10));
+        let completed_seq: Vec<usize> = progress_events.iter().map(|ev| ev.completed).collect();
+        assert_eq!(completed_seq, (1..=10).collect::<Vec<_>>());
     }
 }
